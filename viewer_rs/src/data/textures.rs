@@ -40,6 +40,7 @@ pub struct TextureIndex {
     packs: Vec<(String, usize)>,
     categories: Vec<(String, usize)>,
     by_stem: HashMap<String, usize>,
+    by_rel: HashMap<String, usize>,
     pack_index: HashMap<String, usize>,
 }
 
@@ -90,9 +91,11 @@ impl TextureIndex {
         self.total_bytes = items.iter().map(|t| t.size).sum();
         let mut pack_map: HashMap<String, usize> = HashMap::new();
         self.by_stem.clear();
+        self.by_rel.clear();
         for (i, t) in items.iter().enumerate() {
             *pack_map.entry(t.pack.clone()).or_insert(0) += 1;
             self.by_stem.entry(t.name.to_lowercase()).or_insert(i);
+            self.by_rel.insert(t.rel.to_lowercase(), i);
         }
         let mut packs: Vec<(String, usize)> = pack_map.into_iter().collect();
         packs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
@@ -120,10 +123,6 @@ impl TextureIndex {
 
     pub fn packs(&self) -> &[(String, usize)] {
         &self.packs
-    }
-
-    pub fn pack_of(&self, index: usize) -> &str {
-        self.items.get(index).map(|t| t.pack.as_str()).unwrap_or("")
     }
 
     /// Indices matching the query/pack filter (query matches name or pack).
@@ -176,6 +175,29 @@ impl TextureIndex {
             }
         }
         None
+    }
+
+    /// Resolve a BFLIM reference inside a specific archive directory first (e.g. `arcs/ui/battle_3d/battle_3d`),
+    /// falling back to global stem lookup only when the archive does not contain it.
+    pub fn resolve_in_arc(&self, arc_rel: &str, name: &str) -> Option<&Texture> {
+        let stem = std::path::Path::new(name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let arc = arc_rel.trim().trim_end_matches('/').to_lowercase();
+        if !arc.is_empty() && !stem.is_empty() {
+            let candidate = format!("{arc}/timg/{stem}.png");
+            if let Some(i) = self.by_rel.get(&candidate) {
+                return self.items.get(*i);
+            }
+            if let Some((head, _)) = stem.rsplit_once('_') {
+                let candidate_head = format!("{arc}/timg/{head}.png");
+                if let Some(i) = self.by_rel.get(&candidate_head) {
+                    return self.items.get(*i);
+                }
+            }
+        }
+        self.resolve(name)
     }
 }
 
@@ -283,5 +305,23 @@ mod tests {
             index.packs().iter().filter_map(|(p, _)| crate::data::areas::area_of(p)).collect();
         assert!(areas.contains("b001_101a"), "b001_101a has no texture pack");
         assert!(areas.len() > 100, "only {} areas have textures", areas.len());
+    }
+
+    #[test]
+    fn resolve_in_arc_prefers_matching_archive_over_colliding_stem() {
+        let dirs = crate::utils::Dirs::detect();
+        if !dirs.textures.join("arcs/ui/battle_3d/battle_3d/timg/background_battle_left_3d.png").is_file() {
+            return;
+        }
+        let mut index = super::TextureIndex::default();
+        index.ensure(&dirs);
+        let tex = index
+            .resolve_in_arc("arcs/ui/battle_3d/battle_3d", "background_battle_left_3d.bflim")
+            .expect("battle_3d texture");
+        assert!(
+            tex.rel.replace('\\', "/").starts_with("arcs/ui/battle_3d/battle_3d/timg/"),
+            "expected battle_3d texture, got {}",
+            tex.rel
+        );
     }
 }

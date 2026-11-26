@@ -196,6 +196,36 @@ alpha = fade) in glTF. Draws whose colour combiner reads vertex RGB (baked map l
 stage 1 scaled x2) export `min(rgb * stage0_scale, 1)` per vertex (`dqxi_vc`) and the stage-1
 scale per material (`dqxi_color_scale`); the viewer draws them as `clamp(texture * rgb * scale)`
 without its own shading, glTF gets the clamped product in `COLOR_0`.
+Constant colours: `material_map.json.gz` carries `tev_const` (the RGBA each of the first two stages
+reads as `Constant`, from the GPU command buffer; `SpicaRef materials`). A Modulate stage that reads
+`Constant:Color` multiplies it into the per-vertex colour (a constant-only draw gets one `dqxi_vc`
+per vertex). 218 models are affected: the purple cloud layers and sky of `x004_001a` (all Temple of
+Memory / altar levels), black shadow decals, orange/yellow light shafts and fire. Other combiner
+ops that read a constant (MultAdd, Add, Replace) still count it as white.
+
+Scene lights (2026-11-22): background BCH files carry their own fragment lights and a scene with
+light sets (#0 `24h_directional`, #1 `chara_directional`, #2 `unq_directional`, the area's own).
+A material's `LightSetIndex` picks one; its combiner reads the result as `FragmentPrimaryColor`.
+Emulator RAM check (Temple of Memory 3F, `out/emu/probe/env_ram_978`): the live light records hold
+exactly the stored colours, so the file is the source (x004_001a: ambient (102,0,148) magenta,
+diffuse (0,112,255) blue, point light at (0,30,-53.5)). `SpicaRef materials` writes `lights`, `fog`
+and `frag_light` per draw; the converter writes `dqxi_frag_light amb.rgb dif.rgb kind vec s0` and
+keeps the raw vertex colour; the viewer computes `clamp((amb + dif * max(N.L,0)) * rgb * s0)` per
+pixel. Not emulated yet: point-light distance attenuation, the time-of-day light tables
+(`gamecmn/level_3dBGTime`, `level_3dCharaTime`, 2 rows each) and fog (`gamecmn/level_3dBGFog`,
+145 rows of 7 x 4 RGB, row = `syscmn/level_map` byte +5, columns = time of day; x004's materials have
+fog enabled but row 110's fog parameters are 0). Untextured draws that carry vertex colours (the x004
+sky glow spheres behind the cloud layers) get their own material name and are drawn; before, every
+untextured `default_mat` draw was hidden and the clouds' transparent parts showed black.
+
+Draw order of blended layers: blended draws do not write depth, so their order decides what covers
+what. The game sorts them by H3D mesh `Priority` (x004 cloud rings: outermost `unkai01_g` 0 first,
+innermost `unkai01_a` 6 last); the converter's own order was reversed and the outer rings' dark
+bottoms cut hard edges into the inner clouds. Blended draws with a priority other than 0 write
+`dqxi_priority N` in the MTL; the viewer sorts every non-opaque pass by it (stable, so equal
+priorities keep file order). Grey vertex-colour ramps on blended draws that read
+`PrimaryColor:Alpha` with all-1 vertex alpha (min grey < 0.02) are exported as vertex alpha, since
+that ramp is the fade the game shows.
 
 ### In-game names
 

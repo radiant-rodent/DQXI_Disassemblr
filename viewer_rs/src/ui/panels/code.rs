@@ -4,7 +4,20 @@ use eframe::egui;
 
 use crate::app::ViewerApp;
 use crate::theme;
+use crate::ui::code_symbols::CSymbols;
+use crate::ui::code_view::{self, CodeView, CodeViewOutput, Nav, NoSymbols, Target};
 use crate::ui::{Lang, TextState};
+
+/// Where the Code panel was, for Back / Forward.
+#[derive(Clone, PartialEq, Debug)]
+enum Loc {
+    Func(usize),
+    File(std::path::PathBuf, usize),
+}
+
+fn view_id(name: &str) -> egui::Id {
+    egui::Id::unique(("code_view", name))
+}
 use crate::utils::{human_count, human_size};
 
 /// Rows per page in the function and file lists.
@@ -29,7 +42,6 @@ pub struct CodePanel {
     groups: Vec<(String, Vec<(String, std::path::PathBuf, u64)>)>,
     file_selected: Option<usize>,
     file_text: TextState,
-    find: String,
     page: usize,
     file_page: usize,
     /// show Ghidra's raw output instead of the readable view
@@ -46,6 +58,18 @@ pub struct CodePanel {
     /// what the running job is for: "show", "load-edit", "apply", "revert"
     job_kind: String,
     message: String,
+    back: Vec<Loc>,
+    forward: Vec<Loc>,
+    /// file shown in the Sources tab (also files opened by go-to-definition)
+    open_file: Option<std::path::PathBuf>,
+    /// 1-based line to reveal in the current view once its text is loaded
+    pending_line: Option<usize>,
+    /// address to reveal in the assembly listing once it is loaded
+    pending_addr: Option<u32>,
+    caret: Option<(usize, usize)>,
+    /// Find Usages panel: the symbol shown, and whether only calls are listed
+    usages_for: Option<String>,
+    usages_calls_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,7 +95,6 @@ impl Default for CodePanel {
             groups: Vec::new(),
             file_selected: None,
             file_text: TextState::default(),
-            find: String::new(),
             page: 0,
             file_page: 0,
             raw: false,
@@ -83,6 +106,14 @@ impl Default for CodePanel {
             job: Default::default(),
             job_kind: String::new(),
             message: String::new(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            open_file: None,
+            pending_line: None,
+            pending_addr: None,
+            caret: None,
+            usages_for: None,
+            usages_calls_only: false,
         }
     }
 }
@@ -98,6 +129,291 @@ impl CodePanel {
         self.mode = None;
         self.dirty = true;
     }
+
+    fn here(&self) -> Option<Loc> {
+        match self.tab {
+            Tab::Functions => self.selected.map(Loc::Func),
+            Tab::Sources => self
+                .open_file
+                .clone()
+                .map(|p| Loc::File(p, self.caret.map(|c| c.0).unwrap_or(1))),
+        }
+    }
+
+    /// Remember where we are before jumping somewhere else.
+    fn remember(&mut self) {
+        if let Some(here) = self.here() {
+            if self.back.last() != Some(&here) {
+                self.back.push(here);
+                if self.back.len() > 100 {
+                    self.back.remove(0);
+                }
+            }
+            self.forward.clear();
+        }
+    }
+
+    fn go(&mut self, loc: Loc) {
+        match loc {
+            Loc::Func(index) => {
+                self.tab = Tab::Functions;
+                if self.selected != Some(index) {
+                    self.selected = Some(index);
+                    self.text = TextState::default();
+                }
+            }
+            Loc::File(path, line) => {
+                self.tab = Tab::Sources;
+                if self.open_file.as_ref() != Some(&path) {
+                    self.open_file = Some(path);
+                    self.file_text = TextState::default();
+                }
+                self.pending_line = Some(line);
+            }
+        }
+    }
+
+    fn step(&mut self, nav: Nav) {
+        let here = self.here();
+        let loc = match nav {
+            Nav::Back => self.back.pop(),
+            Nav::Forward => self.forward.pop(),
+        };
+        let Some(loc) = loc else { return };
+        if let Some(here) = here {
+            match nav {
+                Nav::Back => self.forward.push(here),
+                Nav::Forward => self.back.push(here),
+            }
+        }
+        self.go(loc);
+    }
+}
+
+/// Act on what a code view reported: go-to-definition, back/forward, caret.
+fn handle(app: &mut ViewerApp, out: CodeViewOutput) {
+    if out.caret.is_some() {
+        app.panels.code.caret = out.caret;
+    }
+    if let Some(nav) = out.nav {
+        app.panels.code.step(nav);
+    }
+    if let Some(word) = out.find_usages {
+        find_usages(app, &word);
+    }
+    let Some(target) = out.goto else { return };
+    match target {
+        Target::Line(line) => app.panels.code.pending_line = Some(line),
+        Target::Range(..) => {}
+        Target::FunctionLine(addr, line) => {
+            let Some(index) = app.data.as_deref().and_then(|d| d.code.find_addr(addr)) else { return };
+            let panel = &mut app.panels.code;
+            panel.remember();
+            panel.go(Loc::Func(index));
+            panel.view = View::Source;
+            panel.raw = false;
+            panel.pending_line = Some(line);
+        }
+        Target::Function(addr) => {
+            let Some((index, start, has_c)) = app.data.as_deref().and_then(|d| {
+                let i = d.code.find_addr(addr)?;
+                let f = &d.code.functions[i];
+                Some((i, f.address, !f.file.as_os_str().is_empty()))
+            }) else {
+                app.status = format!("no function contains 0x{addr:08X}");
+                return;
+            };
+            let panel = &mut app.panels.code;
+            panel.remember();
+            panel.go(Loc::Func(index));
+            if addr != start {
+                panel.view = View::Assembly;
+                panel.pending_addr = Some(addr);
+            } else if !has_c && panel.view == View::Source {
+                panel.view = View::Assembly;
+            }
+        }
+        Target::File { path, line } => {
+            app.panels.code.remember();
+            if app.panels.code.groups.is_empty() {
+                let dirs = app.dirs.clone();
+                if let Some(data) = app.data.as_mut() {
+                    app.panels.code.groups = data.code.source_groups(&dirs).to_vec();
+                }
+            }
+            let panel = &mut app.panels.code;
+            // select the file in its tree when it is listed there
+            for (g, (_, files)) in panel.groups.iter().enumerate() {
+                if let Some(row) = files.iter().position(|(_, p, _)| *p == path) {
+                    panel.group = g;
+                    panel.file_selected = Some(row);
+                    panel.file_page = row / PAGE;
+                    break;
+                }
+            }
+            panel.go(Loc::File(path, line));
+        }
+        Target::Script { area, line } => app.open_script_at(&area, line, ""),
+    }
+}
+
+/// Open the usages panel for a word: a function (any spelling, `func_XXXXXXXX` included) or a global.
+fn find_usages(app: &mut ViewerApp, word: &str) {
+    let Some(data) = app.data.as_deref() else { return };
+    let code = &data.code;
+    let name = code
+        .find_name(word)
+        .map(|i| code.functions[i].name.clone())
+        .or_else(|| code.symbols.globals.contains_key(word).then(|| word.to_string()))
+        .or_else(|| {
+            let hex = word.trim_start_matches('#').trim_start_matches("0x");
+            u32::from_str_radix(hex, 16).ok().and_then(|a| code.find_addr(a)).map(|i| code.functions[i].name.clone())
+        });
+    match name {
+        Some(name) => app.panels.code.usages_for = Some(name),
+        None => app.status = format!("{word} is not a function or global the code index knows"),
+    }
+}
+
+/// Bottom panel listing where `usages_for` is named; click a row to open it at that line.
+fn usages_panel(app: &mut ViewerApp, ui: &mut egui::Ui) {
+    let Some(name) = app.panels.code.usages_for.clone() else { return };
+    let mut close = false;
+    let mut open: Option<(usize, u32)> = None;
+    egui::Panel::bottom(egui::Id::unique("code_usages_panel"))
+        .resizable(true)
+        .default_size(220.0)
+        .size_range(90.0..=600.0)
+        .frame(egui::Frame::new().fill(theme::BG_RAISED).inner_margin(egui::Margin::same(6)))
+        .show(ui, |ui| {
+            let Some(data) = app.data.as_deref() else { return };
+            let code = &data.code;
+            let calls_only = &mut app.panels.code.usages_calls_only;
+            let list = code.usages.get(&name);
+            ui.horizontal(|ui| {
+                ui.label(theme::accent(format!("Usages of {name}")));
+                match list {
+                    Some(list) => {
+                        let calls = list.iter().filter(|u| u.call).count();
+                        let callers: std::collections::HashSet<usize> = list.iter().map(|u| u.caller).collect();
+                        ui.label(theme::faint_label(format!(
+                            "{} usage(s) in {} function(s)  \u{b7}  {calls} call(s)",
+                            list.len(),
+                            callers.len()
+                        )));
+                    }
+                    None if code.usages.ready() => {
+                        ui.label(theme::faint_label("no usages in the decompiled sources"));
+                    }
+                    None => {
+                        ui.spinner();
+                        ui.label(theme::faint_label("indexing the decompiled sources\u{2026}"));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("\u{d7}").on_hover_text("Close").clicked() {
+                        close = true;
+                    }
+                    ui.toggle_value(calls_only, "calls only")
+                        .on_hover_text("Hide references that only take the address or read the value");
+                });
+            });
+            ui.separator();
+            let Some(list) = list else { return };
+            let rows: Vec<&crate::data::code_usages::Usage> =
+                list.iter().filter(|u| u.call || !*calls_only).collect();
+            egui::ScrollArea::vertical()
+                .id_salt("code_usages_rows")
+                .auto_shrink([false, false])
+                .show_rows(ui, 18.0, rows.len(), |ui, range| {
+                    for u in &rows[range] {
+                        let caller = code.functions.get(u.caller).map(|f| f.name.as_str()).unwrap_or("?");
+                        let resp = ui
+                            .horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(egui::vec2(260.0, 16.0), egui::Sense::hover());
+                                ui.painter().with_clip_rect(r).text(
+                                    r.left_center(),
+                                    egui::Align2::LEFT_CENTER,
+                                    crate::utils::elide(caller, 36),
+                                    egui::FontId::proportional(12.0),
+                                    theme::COL_FUNC,
+                                );
+                                ui.label(theme::faint_label(format!("{:>4}", u.line)));
+                                ui.label(
+                                    egui::RichText::new(if u.call { "call" } else { "ref " })
+                                        .size(10.0)
+                                        .color(if u.call { theme::OK } else { theme::TEXT_FAINT }),
+                                );
+                                ui.label(theme::mono(u.snippet.clone()).size(11.5).color(theme::TEXT_DIM));
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            open = Some((u.caller, u.line));
+                        }
+                    }
+                });
+        });
+    if close {
+        app.panels.code.usages_for = None;
+    }
+    if let Some((caller, line)) = open {
+        let panel = &mut app.panels.code;
+        panel.remember();
+        panel.go(Loc::Func(caller));
+        panel.view = View::Source;
+        panel.raw = false;
+        panel.pending_line = Some(line as usize);
+    }
+}
+
+/// "Ln 3, Col 7 · C" status strip at the bottom of a code view.
+fn caret_bar(ui: &mut egui::Ui, id: &str, caret: Option<(usize, usize)>, lang: &str) {
+    egui::Panel::bottom(egui::Id::unique(("code_caret_bar", id)))
+        .resizable(false)
+        .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::symmetric(6, 2)))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some((l, c)) = caret {
+                    ui.label(theme::faint_label(format!("Ln {l}, Col {c}")));
+                }
+                ui.label(theme::faint_label(lang.to_string()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(theme::faint_label(
+                        "Ctrl+Click / F12 definition \u{b7} hover for docs \u{b7} Ctrl+F find \u{b7} Ctrl+G line \u{b7} Alt+\u{2190}/\u{2192} back",
+                    ));
+                });
+            });
+        });
+}
+
+/// Show `text` read-only with the C/ARM symbol table.
+fn symbol_view(app: &ViewerApp, ui: &mut egui::Ui, name: &str, text: &str, lang: Lang) -> CodeViewOutput {
+    let id = view_id(name);
+    caret_bar(ui, name, app.panels.code.caret, lang_name(lang));
+    match app.data.as_deref() {
+        Some(data) if matches!(lang, Lang::C | Lang::Asm) => {
+            let symbols = CSymbols { code: &data.code };
+            CodeView::new(id, lang, &symbols).show_read_only(ui, text)
+        }
+        _ => CodeView::new(id, lang, &NoSymbols).show_read_only(ui, text),
+    }
+}
+
+fn lang_name(lang: Lang) -> &'static str {
+    match lang {
+        Lang::C => "C",
+        Lang::Asm => "ARM assembly",
+        Lang::Nut => "Squirrel",
+        Lang::NutAsm => "Squirrel bytecode",
+        Lang::Json => "JSON",
+        Lang::Python => "Python",
+        Lang::Plain => "text",
+    }
 }
 
 pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
@@ -110,9 +426,12 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
             data.code.ensure(&app.dirs);
         }
     }
-    if let Some(query) = app.panels.code.request.take() {
+    // keep the request: the search below selects its first match and records history
+    if let Some(query) = app.panels.code.request.clone() {
+        app.panels.code.remember();
         app.panels.code.query = query;
         app.panels.code.dirty = true;
+        app.panels.code.tab = Tab::Functions;
     }
     // The source trees are only needed by the Sources tab, so scan them when it is first opened.
     if app.panels.code.tab == Tab::Sources && app.panels.code.groups.is_empty() {
@@ -157,6 +476,14 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 if ui.selectable_label(app.panels.code.tab == tab, label).clicked() {
                     app.panels.code.tab = tab;
                 }
+            }
+            ui.separator();
+            let (fwd, back) = (!app.panels.code.forward.is_empty(), !app.panels.code.back.is_empty());
+            if ui.add_enabled(fwd, egui::Button::new("\u{2192}")).on_hover_text("Forward (Alt+Right)").clicked() {
+                app.panels.code.step(Nav::Forward);
+            }
+            if ui.add_enabled(back, egui::Button::new("\u{2190}")).on_hover_text("Back (Alt+Left, mouse back button)").clicked() {
+                app.panels.code.step(Nav::Back);
             }
         });
     });
@@ -290,6 +617,9 @@ fn functions_tab(app: &mut ViewerApp, ui: &mut egui::Ui) {
                     });
                 });
             if let Some(index) = clicked {
+                if app.panels.code.selected != Some(index) {
+                    app.panels.code.remember();
+                }
                 app.panels.code.selected = Some(index);
                 app.panels.code.text = TextState::default();
                 let is_cave = app
@@ -306,6 +636,7 @@ fn functions_tab(app: &mut ViewerApp, ui: &mut egui::Ui) {
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::same(6)))
         .show(ui, |ui| {
+            usages_panel(app, ui);
             let Some(index) = app.panels.code.selected else {
                 ui.label(theme::faint_label("Select a function."));
                 return;
@@ -391,6 +722,22 @@ fn detail(app: &mut ViewerApp, ui: &mut egui::Ui, index: usize) {
         if pick(ui, panel.view == View::Edit, true, "Edit assembly", "Change this function; saved into mod/code/code.bin") {
             panel.view = View::Edit;
         }
+        let count = app.data.as_deref().and_then(|d| d.code.usages.count(&func.name));
+        let label = match count {
+            Some(n) => format!("Usages ({n})"),
+            None => "Usages\u{2026}".to_string(),
+        };
+        if ui
+            .selectable_label(app.panels.code.usages_for.as_deref() == Some(func.name.as_str()), label)
+            .on_hover_text("Where this function is called or referenced in the decompiled C (Alt+F7 on any name)")
+            .clicked()
+        {
+            app.panels.code.usages_for = if app.panels.code.usages_for.as_deref() == Some(func.name.as_str()) {
+                None
+            } else {
+                Some(func.name.clone())
+            };
+        }
         if has_c {
             ui.label(theme::faint_label(func.file.to_string_lossy()));
         }
@@ -399,7 +746,7 @@ fn detail(app: &mut ViewerApp, ui: &mut egui::Ui, index: usize) {
     match app.panels.code.view {
         View::Source if has_c => {
             if app.panels.code.text.lines.is_empty() {
-                let readable = readable_path(&app.dirs, &func.file).filter(|_| !app.panels.code.raw);
+                let readable = readable_path(&app.dirs, &func.file, &func.readable_name()).filter(|_| !app.panels.code.raw);
                 let text = match readable.and_then(|p| crate::utils::read_text(&p).ok()) {
                     Some(text) => text,
                     None => app.data.as_mut().map(|d| d.code.text(index)).unwrap_or_default(),
@@ -409,8 +756,12 @@ fn detail(app: &mut ViewerApp, ui: &mut egui::Ui, index: usize) {
                 app.panels.code.text = state;
             }
             let state = std::mem::take(&mut app.panels.code.text);
-            crate::ui::text_view(ui, "code_text", &state, true);
+            if let Some(line) = app.panels.code.pending_line.take() {
+                code_view::reveal_line(ui.ctx(), view_id("c"), &state.text, line);
+            }
+            let out = symbol_view(app, ui, "c", &state.text, Lang::C);
             app.panels.code.text = state;
+            handle(app, out);
         }
         View::Source | View::Assembly => {
             if app.panels.code.asm_for != Some(func.address) && !app.panels.code.job.running() {
@@ -420,8 +771,17 @@ fn detail(app: &mut ViewerApp, ui: &mut egui::Ui, index: usize) {
                 ui.label(theme::faint_label("disassembling\u{2026}"));
             } else {
                 let state = std::mem::take(&mut app.panels.code.asm);
-                crate::ui::text_view(ui, "code_asm", &state, true);
+                if let Some(addr) = app.panels.code.pending_addr.take() {
+                    let key = format!("{addr:08X}");
+                    if let Some(line) = state.text.lines().position(|l| l.starts_with(&key)) {
+                        code_view::reveal_line(ui.ctx(), view_id("asm"), &state.text, line + 1);
+                    }
+                } else if let Some(line) = app.panels.code.pending_line.take() {
+                    code_view::reveal_line(ui.ctx(), view_id("asm"), &state.text, line);
+                }
+                let out = symbol_view(app, ui, "asm", &state.text, Lang::Asm);
                 app.panels.code.asm = state;
+                handle(app, out);
             }
         }
         View::Diff => diff_view(ui, patch.as_ref()),
@@ -543,15 +903,17 @@ fn edit_view(app: &mut ViewerApp, ui: &mut egui::Ui, func: &crate::data::code::F
     ui.label(theme::faint_label(
         "One instruction per line; the address and bytes columns are ignored. Branch targets are absolute (bl #0x724a00). Comments start with ; or @.",
     ));
-    egui::ScrollArea::vertical().id_salt("code_edit").auto_shrink([false, false]).show(ui, |ui| {
-        ui.add(
-            egui::TextEdit::multiline(&mut app.panels.code.edit)
-                .font(egui::TextStyle::Monospace)
-                .code_editor()
-                .desired_width(f32::INFINITY)
-                .desired_rows(30),
-        );
-    });
+    caret_bar(ui, "edit", app.panels.code.caret, "ARM assembly (editable) \u{b7} Ctrl+/ comment \u{b7} Ctrl+D duplicate");
+    let mut edit = std::mem::take(&mut app.panels.code.edit);
+    let out = match app.data.as_deref() {
+        Some(data) => {
+            let symbols = CSymbols { code: &data.code };
+            CodeView::new(view_id("edit"), Lang::Asm, &symbols).show_editable(ui, &mut edit)
+        }
+        None => CodeView::new(view_id("edit"), Lang::Asm, &NoSymbols).show_editable(ui, &mut edit),
+    };
+    app.panels.code.edit = edit;
+    handle(app, out);
 }
 
 fn sources_tab(app: &mut ViewerApp, ui: &mut egui::Ui) {
@@ -571,7 +933,6 @@ fn sources_tab(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 app.panels.code.group = index;
                 app.panels.code.file_page = 0;
                 app.panels.code.file_selected = None;
-                app.panels.code.file_text = TextState::default();
             }
         }
     });
@@ -611,18 +972,26 @@ fn sources_tab(app: &mut ViewerApp, ui: &mut egui::Ui) {
                     }
                 });
             if let Some(row) = clicked {
+                if let Some((_, path, _)) = files.get(row) {
+                    if app.panels.code.open_file.as_ref() != Some(path) {
+                        app.panels.code.remember();
+                        app.panels.code.open_file = Some(path.clone());
+                        app.panels.code.file_text = TextState::default();
+                    }
+                }
                 app.panels.code.file_selected = Some(row);
-                app.panels.code.file_text = TextState::default();
             }
         });
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::same(6)))
         .show(ui, |ui| {
-            let Some(row) = app.panels.code.file_selected else {
+            usages_panel(app, ui);
+            let Some(path) = app.panels.code.open_file.clone() else {
                 ui.label(theme::faint_label("Select a file."));
                 return;
             };
-            let Some((rel, path, size)) = files.get(row).cloned() else { return };
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let rel = crate::data::rel_string(&path, &app.dirs.root);
             if app.panels.code.file_text.lines.is_empty() {
                 let text = crate::utils::read_text(&path).unwrap_or_else(|e| format!("// {e}"));
                 let mut state = TextState::default();
@@ -645,13 +1014,22 @@ fn sources_tab(app: &mut ViewerApp, ui: &mut egui::Ui) {
             });
             ui.separator();
             let state = std::mem::take(&mut app.panels.code.file_text);
-            crate::ui::text_view(ui, "code_file", &state, true);
+            if let Some(line) = app.panels.code.pending_line.take() {
+                code_view::reveal_line(ui.ctx(), view_id("file"), &state.text, line);
+            }
+            let lang = state.lang;
+            let out = symbol_view(app, ui, "file", &state.text, lang);
             app.panels.code.file_text = state;
+            handle(app, out);
         });
 }
 
 /// decomp/ghidra/<rel> -> decomp/readable/<rel> when the readable view exists.
-fn readable_path(dirs: &crate::utils::Dirs, file: &std::path::Path) -> Option<std::path::PathBuf> {
+fn readable_path(dirs: &crate::utils::Dirs, file: &std::path::Path, readable_name: &str) -> Option<std::path::PathBuf> {
+    let by_name = dirs.decomp.join("readable").join("functions").join(readable_name);
+    if by_name.is_file() {
+        return Some(by_name);
+    }
     let rel = file.strip_prefix(dirs.decomp.join("ghidra")).ok()?;
     let path = dirs.decomp.join("readable").join(rel);
     path.is_file().then_some(path)

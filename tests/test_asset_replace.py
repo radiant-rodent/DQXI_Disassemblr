@@ -74,6 +74,31 @@ class TextureRoundTripTests(unittest.TestCase):
         mae = float(np.abs(rgba.astype(int) - again.astype(int)).mean())
         self.assertLess(mae, 12.0, f"ETC1 reintroduced a large error ({mae:.1f})")
 
+    def test_bflim_flags8_transpose_orientation_and_roundtrip(self):
+        """flags=8 BFLIMs transpose stored axes cleanly on decode and re-encode."""
+        line_bflim = PROJECT_ROOT / "game_data/arcs/ui/battle_2d/battle_2d/timg/win_line_center_2d.bflim"
+        if line_bflim.is_file():
+            rgba, info = texture_tool.decode_bflim(line_bflim.read_bytes())
+            self.assertEqual(info["flags"], 8)
+            self.assertEqual(rgba.shape, (8, 8, 4))
+            self.assertTrue(np.all(rgba[3, :, 3] > 200), "horizontal separator should sit across row y=3")
+            self.assertTrue(np.all(rgba[0, :, 3] < 32), "row y=0 should remain transparent")
+
+        map_bflim = PROJECT_ROOT / "game_data/arcs/ui/map/m002_001a_2d/m002_001b/timg/w001_001b_test.bflim"
+        if map_bflim.is_file():
+            raw = map_bflim.read_bytes()
+            rgba, info = texture_tool.decode_bflim(raw)
+            self.assertEqual(info["flags"], 8)
+            self.assertEqual(rgba.shape, (256, 512, 4))
+            ys, xs = np.where(np.any(rgba[..., :3] > 8, axis=-1))
+            self.assertLessEqual(int(xs.max()), 325, "map image must stay in left 320px, not duplicate on right")
+            self.assertLessEqual(int(ys.max()), 225, "map image must stay in top 220px")
+            rebuilt = texture_tool.encode_bflim(rgba, info, footer_template=raw)
+            self.assertEqual(len(rebuilt), len(raw))
+            again, _ = texture_tool.decode_bflim(rebuilt)
+            mae = float(np.abs(rgba.astype(int) - again.astype(int)).mean())
+            self.assertLess(mae, 12.0, f"flags=8 ETC1 roundtrip error too high ({mae:.1f})")
+
     def test_four_bit_formats_pack_and_unpack(self):
         """L4/A4 store two pixels per byte; the encoder must not fall back to RGBA8."""
         for fmt in (12, 13):

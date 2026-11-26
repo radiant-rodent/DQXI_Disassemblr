@@ -65,7 +65,60 @@ def clone(src: str, dst: str, mod: Path, bch: Path | None = None) -> list[Path]:
 
             rebuild_pack(target, f"{dst}.bch", bch, target)
         out.append(target)
+    out.append(copy_level_map_row(src, dst, mod))
     return out
+
+
+def _member(pack_path: Path, member: str) -> bytes | None:
+    from tools import pack as packlib
+
+    if not pack_path.is_file():
+        return None
+    p = packlib.Pack.parse(pack_path.read_bytes())
+    return next((e.data for e in p.entries if e.name == member), None)
+
+
+def copy_level_map_row(src: str, dst: str, mod: Path) -> Path:
+    """Give the slot ``dst`` the ``syscmn/level_map`` row of ``src`` (28 bytes; only the name pointer at +0 stays the slot's).
+
+    The row holds the map type at +6 (town / dungeon / field ...: whether monsters appear, which camera) and the region at +4
+    (which ``param/region/r<N>/npc_list`` and ``npc_ie`` the level's characters come from). Without it a clone behaves like
+    the slot's old area (a dungeon clone needed the sewer's row, emulator-checked). Builds on the mod's
+    level_map when one is staged, so earlier clones keep their rows."""
+    import struct
+
+    from tools.export_mod import stage_member
+
+    raw = _member(mod / "romfs" / "syscmn.pack", "level_map.bxon") or (ROOT / "game_data" / "packs" / "syscmn" / "level_map.bxon").read_bytes()
+    lm = bytearray(raw)
+
+    def row_of(name: str) -> int:
+        for i in range((len(lm) - 0x2C) // 28):
+            base = 0x2C + i * 28
+            at = (base + struct.unpack_from("<I", lm, base)[0]) & 0xFFFFFFFF
+            if at < len(lm) and lm[at:at + 24].split(b"\0")[0].decode("ascii", "replace") == name:
+                return i
+        raise SystemExit(f"{name} has no row in syscmn/level_map")
+
+    s, d = 0x2C + row_of(src) * 28, 0x2C + row_of(dst) * 28
+    lm[d + 4:d + 28] = lm[s + 4:s + 28]
+    work = ROOT / "build" / "new_map"
+    work.mkdir(parents=True, exist_ok=True)
+    out = work / "level_map.bxon"
+    out.write_bytes(bytes(lm))
+    stage_member("syscmn.pack", "level_map.bxon", out, mod, work_dir=work / "staged")
+    # the Level Editor reads level types and regions from the retail tables; this file tells it what the mod changed
+    import json
+
+    ov_path = ROOT / "editor_projects" / "level_map_overrides.json"
+    ov_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        ov = json.loads(ov_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        ov = {}
+    ov[dst] = {"source": src, "region": lm[d + 4], "map_type": lm[d + 6]}
+    ov_path.write_text(json.dumps(ov, indent=1), encoding="utf-8")
+    return mod / "romfs" / "syscmn.pack"
 
 
 if __name__ == "__main__":

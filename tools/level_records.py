@@ -470,6 +470,52 @@ def verify(before: bytes, after: bytes, level: Level, known_before: set[int], ar
 
 
 # ---------------------------------------------------------------------------
+# monster spawn keys (A1: unique low u16 at record +0x84 per level)
+# ---------------------------------------------------------------------------
+SPAWN_KEY_BASE = 0xA12B
+
+
+def _is_monster_spawn_array(arr: Array) -> bool:
+    return (
+        arr.esize == 136
+        and arr.parent is not None
+        and arr.parent.esize > MAX_WRAPPER * 2
+        and (arr.desc - (arr.parent.block + arr.parent_index * arr.parent.esize)) == 0x08
+    )
+
+
+def _ensure_unique_spawn_key(level: Level, element: int) -> None:
+    """Give an imported/duplicated monster_spawn record a unique low u16 key at +0x84 (keep high u16)."""
+    try:
+        arr = level.array_of(element)
+    except RecordError:
+        return
+    if not _is_monster_spawn_array(arr):
+        return
+    used: set[int] = set()
+    for a in level.arrays.values():
+        if not _is_monster_spawn_array(a):
+            continue
+        for i in range(a.count):
+            rec = a.block + i * a.esize
+            if rec != element:
+                used.add(struct.unpack_from("<H", level.raw, rec + 0x84)[0])
+    cur = struct.unpack_from("<H", level.raw, element + 0x84)[0]
+    if cur not in used:
+        return
+    cand = SPAWN_KEY_BASE
+    for _ in range(0x1000):
+        if cand not in used:
+            struct.pack_into("<H", level.raw, element + 0x84, cand)
+            return
+        cand = (cand + 0x10) & 0xFFFF
+    for cand in range(0x10000):
+        if cand not in used:
+            struct.pack_into("<H", level.raw, element + 0x84, cand)
+            return
+
+
+# ---------------------------------------------------------------------------
 # operations on bytes
 # ---------------------------------------------------------------------------
 def apply_ops(raw: bytes, ops: list[dict]) -> tuple[bytes, list[dict]]:
@@ -494,12 +540,21 @@ def apply_ops(raw: bytes, ops: list[dict]) -> tuple[bytes, list[dict]]:
             before = level.finish()
             region_start = len(before)
             anchor = int(str(op["anchor"]), 16) if op.get("anchor") else None
-            level.import_record(donor, offset, anchor)
+            # companions first (an exit's +0x188 trigger volume, matched to the exit by its event hash)
+            ranges = []
+            for comp in op.get("with") or []:
+                level.import_record(donor, int(str(comp), 16), anchor)
+                ranges += level.new_ranges
+                level.finish()
+            element = level.import_record(donor, offset, anchor)
+            level.new_ranges = ranges + level.new_ranges
             after = level.finish()
             try:
                 level.decoder().decode()
             except Exception as exc:  # the result must still decode
                 raise RecordError(f"the level does not decode after the import: {exc}") from exc
+            _ensure_unique_spawn_key(level, element)
+            after = level.finish()
             if op.get("set"):
                 level.raw = bytearray(_set_new_transform(level, after, region_start, op))
                 after = level.finish()
@@ -509,8 +564,9 @@ def apply_ops(raw: bytes, ops: list[dict]) -> tuple[bytes, list[dict]]:
         known_before = set(level.known)
         arr, index = level.unit_for(offset)
         region_start = len(before)
+        element = None
         if kind == "duplicate":
-            level.duplicate(offset)
+            element = level.duplicate(offset)
         elif kind == "delete":
             masked = arr is not None and arr.esize == 100 and arr.count == 1
             if masked:
@@ -524,9 +580,13 @@ def apply_ops(raw: bytes, ops: list[dict]) -> tuple[bytes, list[dict]]:
         after = level.finish()
         if not (kind == "delete" and arr is not None and arr.esize == 100 and arr.count == 1):
             verify(before, after, level, known_before, arr, kind, index)
-        if kind == "duplicate" and op.get("set"):
-            level.raw = bytearray(_set_new_transform(level, after, region_start, op))
-            after = level.finish()
+        if kind == "duplicate":
+            if element is not None:
+                _ensure_unique_spawn_key(level, element)
+                after = level.finish()
+            if op.get("set"):
+                level.raw = bytearray(_set_new_transform(level, after, region_start, op))
+                after = level.finish()
         results.append({"op": kind, "source": f"0x{offset:X}", "new_region": [region_start, len(after)]})
     return level.finish(), results
 

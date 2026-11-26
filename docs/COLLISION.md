@@ -2,7 +2,7 @@
 
 Collision is **not** in `level3d.bxon`. Every level has binary files next to its background model in the 3D bg pack:
 `game_data/packs/3d/bg/<level>/<level>_chit.rcb`, `_yhit.rcb` and (some levels) `_vhit.rcb`, `_02_chit.rcb` ... 1,213 `.rcb` files in all.
-The names read: **chit** = character hit (walls/solid), **yhit** = floor / height, **vhit** = view/camera hit (guess from the suffixes; to be confirmed by perturbing one).
+The names read: **chit** = character hit (walls/solid), **yhit** = simplified walls the roaming monster symbols collide with (proven, see below; first guessed to be floor / height), **vhit** = view/camera hit (still a guess from the suffix).
 
 ## Header (`rcbl`, 0x54 bytes), from `b002_105a_chit.rcb` (2,916 bytes, the Heliodor church) and `_yhit.rcb` (1,620 bytes)
 
@@ -98,3 +98,29 @@ Checkerboard room comparison (`out/emu/probe/cc_cmp.png`, hero visible in the al
 ## PROVEN (clean): collision generated from an OBJ keeps the hero in a custom room
 
 All-custom checkerboard room (`out/coltest/full_room_tex.bch`), cloned slot, hero walking left (`out/emu/probe/cc_cmp2.png`): with the collision generated from the room's walls (`rcb_tool.from_obj`, `open_chit.rcb`) the hero stays inside the room; with an **empty** collision file (every shape dropped) the hero and his companion walk out of the room into the void. So generated collision is in force and is what keeps the player inside authored geometry.
+
+## PROVEN: collision triangles are one-sided (2026-11-22, custom dungeon level)
+
+A `_chit.rcb` triangle blocks only from the side its normal (counter-clockwise winding, `(b-a) x (c-a)`) faces. Retail walls are
+closed solids whose faces point toward the walkable space (church right wall x = 6.5 faces -x; pews are boxes with outward faces).
+A generated dungeon's walls all had one winding (every x-wall facing +x, every z-wall facing -z), so the west and south walls
+blocked and the east and north walls let the hero (and roaming monster symbols) walk out into the void, independent of shape
+splitting, the donor file or the header box. Giving every wall quad both windings made the
+end room's east and north walls block (emulator `out/emu/probe/walk7_87535`). Floors in `_yhit.rcb` face up (+y).
+Rule for generated collision: emit faces toward the walkable side, or both windings when the side is unknown.
+
+## `_yhit.rcb` is NOT a floor file: it is the monster-symbol walls (2026-11-22)
+
+Tally over 400 retail dungeon files: `_chit.rcb` = 55k wall triangles + ~45k upward floor triangles (floors carry surface attributes
+1, 2, 193..247); `_yhit.rcb` = 25k wall triangles, 8.7k upward (tops of closed boxes), named `*_wallShape2` / `pCubeShape*`: a
+simplified wall set (top views of d002_003a: chit blue, yhit red). In a generated dungeon a floor-only yhit let roaming
+monster symbols walk into the rock, and while the rock's flat tops were in it, symbols spawned standing on top of the rock.
+With chit = walls + floor and yhit = the same walls (no floor, no tops), a monster symbol spawned on the corridor floor and walked to the
+hero (emulator mobs5_88117); the hero is still blocked by the end-room walls (walk8_88205).
+Still a working model, not decompiled: which code reads yhit has not been traced.
+
+## Monster zone size is the FULL extent (data check)
+
+110 retail dungeon zones against their level's floor bounds: read as a half extent, 95 reach past the floor; read as the full
+size, 28 do. Symbols spawn anywhere inside a zone, so a zone must fit the walkable area (generated dungeon: walkable cells minus half a cell).
+Retail spawn points sit at floor height (0 to -0.8 below the floor sample).

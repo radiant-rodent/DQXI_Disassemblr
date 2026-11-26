@@ -27,10 +27,6 @@ pub struct AssetJob {
 }
 
 impl AssetJob {
-    pub fn is_running(&self) -> bool {
-        self.running
-    }
-
     /// Starts `python tools/asset_replace.py <args…> --json` on a worker thread.
     pub fn start(&mut self, root: &Path, args: Vec<String>) {
         if self.running {
@@ -138,15 +134,6 @@ impl AssetJob {
             .get("mod_file")
             .and_then(Value::as_str)
             .map(str::to_owned)
-    }
-
-    /// True when the last result was a successful replace (as opposed to export/inspect).
-    pub fn replaced(&self) -> bool {
-        self.result
-            .as_ref()
-            .and_then(|v| v.get("action"))
-            .and_then(Value::as_str)
-            == Some("replace")
     }
 }
 
@@ -261,12 +248,12 @@ impl AssetTools {
             });
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
         } else if let Some(error) = &self.job.error {
-            ui.colored_label(crate::theme::ERR, format!("✖ {error}"));
+            ui.colored_label(crate::theme::ERR, format!("Error: {error}"));
         } else if !self.job.message.is_empty() && self.job.message != "running…" {
             ui.label(crate::theme::dim_label(self.job.message.replace(root.to_string_lossy().as_ref(), "")));
         }
         for warning in &self.job.warnings {
-            ui.label(egui::RichText::new(format!("⚠ {warning}")).color(crate::theme::WARN).size(11.5));
+            ui.label(egui::RichText::new(format!("Warning: {warning}")).color(crate::theme::WARN).size(11.5));
         }
         if self.job.staged_path().is_some() {
             ui.label(crate::theme::faint_label(

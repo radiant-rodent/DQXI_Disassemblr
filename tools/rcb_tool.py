@@ -142,8 +142,12 @@ def add_box(data: bytes, lo: tuple, hi: tuple, name_index: int = 0, attribute: i
     return add_mesh(data, verts, tris, name_index, attribute)
 
 
-def from_obj(data: bytes, obj, drop_existing: bool = True) -> bytes:
-    """Replace a level's collision with the geometry of an OBJ (every face becomes solid); the old shapes are emptied first."""
+def from_obj(data: bytes, obj, drop_existing: bool = True, grid: float | None = None, attribute: int = 0) -> bytes:
+    """Replace a level's collision with the geometry of an OBJ (every face becomes solid); the old shapes are emptied first.
+
+    ``grid``: split the faces into one shape per ``grid`` x ``grid`` cell (XZ, by triangle centre), like the retail files'
+    many small shapes, so each shape's stored bounds are tight. With one level-sized shape the hero collided correctly but
+    roaming monster symbols walked over the void beside the corridors (emulator, custom dungeon level)."""
     from tools.model_import import read_obj
 
     from pathlib import Path as _P
@@ -152,7 +156,21 @@ def from_obj(data: bytes, obj, drop_existing: bool = True) -> bytes:
     if drop_existing:
         for i in range(len(sections(bytes(out)))):
             drop_shape(out, i)
-    return add_mesh(bytes(out), verts, [tuple(c[0] for c in t) for t in tris])
+    faces = [tuple(c[0] for c in t) for t in tris]
+    if not grid:
+        return add_mesh(bytes(out), verts, faces, attribute=attribute)
+    groups: dict = {}
+    for f in faces:
+        cx = sum(verts[i][0] for i in f) / len(f)
+        cz = sum(verts[i][2] for i in f) / len(f)
+        groups.setdefault((int(cx // grid), int(cz // grid)), []).append(f)
+    data = bytes(out)
+    for key in sorted(groups):
+        fs = groups[key]
+        used = sorted({i for f in fs for i in f})
+        remap = {old: new for new, old in enumerate(used)}
+        data = add_mesh(data, [verts[i] for i in used], [tuple(remap[i] for i in f) for f in fs], attribute=attribute)
+    return data
 
 
 def main() -> int:

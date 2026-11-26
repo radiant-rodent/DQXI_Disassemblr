@@ -19,7 +19,6 @@ pub struct Camera {
     pub fov: f32,
     pub invert_horizontal: bool,
     pub invert_vertical: bool,
-    pub ortho: bool,
 }
 
 impl Default for Camera {
@@ -32,7 +31,6 @@ impl Default for Camera {
             fov: 42.0,
             invert_horizontal: false,
             invert_vertical: false,
-            ortho: false,
         }
     }
 }

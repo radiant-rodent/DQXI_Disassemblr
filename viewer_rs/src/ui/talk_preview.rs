@@ -106,6 +106,39 @@ fn name_len(speaker: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Name plate size (2..12) for `speaker`. The game's plate animations `name<N>` are made for N full-width (Japanese)
+/// characters; Latin letters are about half as wide, so counting characters makes the plate grow twice as fast as the
+/// name. The plate is picked by the name's drawn width instead, as N full-width characters of the name font.
+fn plate_chars(app: &mut ViewerApp, ctx: &egui::Context, mode2d: bool, speaker: &str) -> usize {
+    let count = name_len(speaker).clamp(2, 12);
+    let root = app.dirs.root.clone();
+    let base = app.panels.editor.talk_preview.scenes.entry((mode2d, 2)).or_insert_with(|| Arc::new(build_scene(&root, mode2d, 2))).clone();
+    let Some(text) = base.quads.iter().find(|q| q.pane == "txt_name_l").and_then(|q| q.text.clone()) else { return count };
+    let Some(font_name) = text.font.clone() else { return count };
+    let Some((font, _)) = (Fonts { app }).get(ctx, &font_name) else { return count };
+    if font.width <= 0.0 || text.size_x <= 0.0 {
+        return count;
+    }
+    let sx = text.size_x / font.width;
+    let char_space = text.char_space / sx;
+    let plain: String = pages(speaker)
+        .first()
+        .and_then(|p| p.first())
+        .map(|line| {
+            line.iter()
+                .map(|r| match r {
+                    Run::Char(c) => c.to_string(),
+                    Run::Var(slot) => var_text(*slot),
+                    Run::Ruby(base, _) => base.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let w = font.place_line(&plain, char_space).1 * sx;
+    let full = text.size_x + text.char_space;
+    ((w / full.max(1.0)).ceil() as usize).clamp(2, 12)
+}
+
 fn load_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
@@ -161,10 +194,13 @@ const YESNO: usize = 99;
 
 fn build_scene(root: &Path, mode2d: bool, name_chars: usize) -> Scene {
     let suffix = if mode2d { "2d" } else { "3d" };
-    let dir = root.join("game_assets/layouts/arcs/ui").join(format!("common_{suffix}")).join(format!("common_{suffix}"));
+    let arc_rel = format!("arcs/ui/common_{suffix}/common_{suffix}");
+    let dir = root.join("game_assets/layouts").join(&arc_rel);
     if name_chars == YESNO {
         return match load_json(&dir.join("blyt").join(format!("win_yesno_{suffix}.bflyt.json"))) {
-            Some(json) => layout_scene::build(&json, &mut |part| load_json(&dir.join("blyt").join(format!("{part}.bflyt.json")))),
+            Some(json) => layout_scene::build_in_arc(&json, &arc_rel, None, &mut |part| {
+                Some((load_json(&dir.join("blyt").join(format!("{part}.bflyt.json")))?, arc_rel.clone()))
+            }),
             None => Scene::default(),
         };
     }
@@ -177,10 +213,10 @@ fn build_scene(root: &Path, mode2d: bool, name_chars: usize) -> Scene {
     } else {
         Vec::new()
     };
-    layout_scene::build(&json, &mut |part| {
+    layout_scene::build_in_arc(&json, &arc_rel, None, &mut |part| {
         let mut v = load_json(&dir.join("blyt").join(format!("{part}.bflyt.json")))?;
         resize_panes(&mut v, &widths);
-        Some(v)
+        Some((v, arc_rel.clone()))
     })
 }
 
@@ -322,8 +358,9 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui, mode2d: bool, speaker: &str,
     let page = page.min(all.len().saturating_sub(1));
     let lines = all.get(page).cloned().unwrap_or_default();
     let named = !speaker.trim().is_empty();
-    let key = (mode2d, if named { name_len(speaker).clamp(2, 12) } else { 0 });
     let root = app.dirs.root.clone();
+    let plate = if named { plate_chars(app, ui.ctx(), mode2d, speaker) } else { 0 };
+    let key = (mode2d, plate);
     let scene = app.panels.editor.talk_preview.scenes.entry(key).or_insert_with(|| Arc::new(build_scene(&root, mode2d, key.1))).clone();
     let mut notes = Vec::new();
     let asking = yesno && page + 1 >= all.len();
@@ -366,7 +403,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui, mode2d: bool, speaker: &str,
         }
         if !q.frame_only {
             let texture = q.texture.as_ref().and_then(|name| {
-                let path = app.data.as_deref()?.textures.resolve(name)?.path.clone();
+                let path = app.data.as_deref()?.textures.resolve_in_arc(&q.tex_arc, name)?.path.clone();
                 app.layout_tex.get(&ctx, &app.pool, &path).map(|h| h.id())
             });
             if q.texture.is_some() && texture.is_none() {

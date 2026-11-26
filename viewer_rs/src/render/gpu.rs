@@ -22,7 +22,9 @@ layout(location = 4) in float a_alpha;
 layout(location = 5) in vec3 a_rgb;
 uniform mat4 u_mvp;
 uniform mat4 u_model;
+uniform mat4 u_view;
 out vec3 v_normal;
+out vec3 v_view_normal;
 out vec3 v_world;
 out vec2 v_uv;
 out vec2 v_mask_uv;
@@ -32,6 +34,7 @@ void main() {
     vec4 world = u_model * vec4(a_pos, 1.0);
     v_world = world.xyz;
     v_normal = mat3(u_model) * a_normal;
+    v_view_normal = mat3(u_view) * v_normal;
     v_uv = a_uv;
     v_mask_uv = a_mask_uv;
     v_alpha = a_alpha;
@@ -41,6 +44,7 @@ void main() {
 
 const MESH_FS: &str = r#"#version 330 core
 in vec3 v_normal;
+in vec3 v_view_normal;
 in vec3 v_world;
 in vec2 v_uv;
 in vec2 v_mask_uv;
@@ -54,15 +58,25 @@ uniform float u_use_texture;
 uniform float u_alpha_cutoff;
 uniform float u_unlit;
 uniform float u_color_scale;    // > 0: baked vertex lighting, colour = tex * rgb * scale
+uniform float u_frag_on;        // 1: the game's per-pixel scene light (stage 0 = clamp(light * rgb * s0))
+uniform vec3 u_light_amb;
+uniform vec3 u_light_dif;
+uniform vec4 u_light_vec;       // xyz = direction (w 0) or point position (w 1), model space
+uniform float u_light_s0;
+uniform mat4 u_model;
 uniform sampler2D u_texture;
 uniform sampler2D u_mask;
 uniform float u_mask_channel;   // 0 none, 1 red, 2 1-red, 3 alpha, 4 1-alpha
+uniform sampler2D u_env_map;
+uniform float u_env_mode;       // 0 none, 1 metal*a, 2 metal*(1-a), 3 gloss*a, 4 gloss*(1-a)
 out vec4 frag;
 void main() {
     vec3 base = u_color;
     float alpha = 1.0;
+    float tex_alpha = 1.0;
     if (u_use_texture > 0.5) {
         vec4 tex = texture(u_texture, v_uv);
+        tex_alpha = tex.a;
         alpha = tex.a;
         if (u_mask_channel > 0.5) {
             // the game's alpha combiner reads this channel of a second texture
@@ -76,12 +90,9 @@ void main() {
         if (u_alpha_cutoff < 0.0) alpha = 1.0;
         base *= tex.rgb;
     }
-    if (u_color_scale > 0.0) {                    // the game's own baked lighting
-        base = clamp(base * v_rgb * u_color_scale, 0.0, 1.0);
-        frag = vec4(mix(base, vec3(0.95, 0.72, 0.25), u_highlight * 0.45), alpha);
-        return;
-    }
     if (u_unlit > 0.5) {                          // additive / multiply: no shading
+        // the game's vertex colour still tints them (sky glow spheres: vertex rgb * constant colour)
+        if (u_color_scale > 0.0) base = clamp(base * v_rgb * u_color_scale, 0.0, 1.0);
         frag = vec4(base, alpha);
         return;
     }
@@ -93,10 +104,48 @@ void main() {
     float d1 = max(dot(n, key), 0.0);
     float d2 = max(dot(n, fill), 0.0);
     float rim = pow(1.0 - max(dot(n, v), 0.0), 2.5);
-    vec3 lit = base * (0.30 + 0.70 * d1 + 0.22 * d2)
-             + vec3(0.20) * pow(max(dot(n, normalize(key + v)), 0.0), 48.0)
-             + base * rim * 0.10;
-    lit = mix(lit, base, u_flat);
+    vec3 lit;
+    if (u_color_scale > 0.0) {                    // the game's own baked lighting
+        vec3 rgb = v_rgb;
+        if (u_frag_on > 0.5) {
+            // PICA fragment lighting: ambient + diffuse * max(N.L, 0), then the combiner's stage 0 clamps
+            vec3 l = u_light_vec.w > 0.5
+                ? normalize((u_model * vec4(u_light_vec.xyz, 1.0)).xyz - v_world)
+                : normalize(-(mat3(u_model) * u_light_vec.xyz));
+            vec3 nn = normalize(v_normal);
+            vec3 light = clamp(u_light_amb + u_light_dif * max(dot(nn, l), 0.0), 0.0, 1.0);
+            rgb = clamp(light * v_rgb * u_light_s0, 0.0, 1.0);
+        }
+        lit = clamp(base * rgb * u_color_scale, 0.0, 1.0);
+    } else {
+        lit = base * (0.30 + 0.70 * d1 + 0.22 * d2)
+            + vec3(0.20) * pow(max(dot(n, normalize(key + v)), 0.0), 48.0)
+            + base * rim * 0.10;
+    }
+    if (u_env_mode > 0.5) {
+        vec3 vn = normalize(v_view_normal);
+        vec2 env_uv = vec2(vn.x * 0.5 + 0.5, 0.5 - vn.y * 0.5);
+        vec3 env = texture(u_env_map, env_uv).rgb;
+        if (u_env_mode < 2.5) {
+            // PICA200 metallic TEV: dark charcoal albedo + bright CameraSphereEnvMap reflection + chrome rim sheen
+            float mask = (u_env_mode > 1.5) ? (1.0 - tex_alpha) : tex_alpha;
+            vec3 chrome = env * 1.85 + vec3(0.24, 0.26, 0.30) * (0.35 + 0.65 * rim + 0.45 * d1);
+            lit = clamp(lit + mask * chrome, 0.0, 1.0);
+        } else if (u_env_mode < 4.5) {
+            // Glossy non-metal (e.g. Slime): subtle spherical reflection highlight over diffuse color
+            float mask = (u_env_mode > 3.5) ? (1.0 - tex_alpha) : tex_alpha;
+            lit = clamp(lit + mask * env * 0.75, 0.0, 1.0);
+        } else {
+            // Multiplicative env-map reflection (e.g. gold/metal plates modulating albedo by CameraSphereEnvMap)
+            float mul_mask = (u_env_mode > 5.5) ? tex_alpha : 1.0;
+            vec3 spec_glint = vec3(0.22) * pow(max(dot(n, normalize(key + v)), 0.0), 32.0) * env;
+            vec3 env_lit = base * (0.35 + env * 2.1) + base * env * (0.45 * d1 + 0.55 * rim) + spec_glint;
+            lit = clamp(mix(lit, env_lit, mul_mask), 0.0, 1.0);
+        }
+    }
+    if (u_color_scale <= 0.0) {
+        lit = mix(lit, base, u_flat);
+    }
     lit = mix(lit, vec3(0.95, 0.72, 0.25), u_highlight * 0.45);
     frag = vec4(lit, alpha);
 }"#;
@@ -156,11 +205,11 @@ struct Buffers {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     ebo: glow::Buffer,
-    index_count: i32,
     vertex_count: i32,
 }
 
 struct GpuGroup {
+    node: String,
     texture: Option<glow::Texture>,
     color: [f32; 3],
     blend: Blend,
@@ -168,7 +217,11 @@ struct GpuGroup {
     hidden: bool,
     mask: Option<glow::Texture>,
     mask_channel: f32,
+    env: Option<glow::Texture>,
+    env_mode: f32,
     color_scale: f32,
+    frag_light: Option<super::mesh::FragLight>,
+    priority: i32,
     index_start: i32,
     index_count: i32,
 }
@@ -188,6 +241,7 @@ pub struct GlRenderer {
     mesh_prog: glow::Program,
     mesh_mvp: glow::UniformLocation,
     mesh_model: glow::UniformLocation,
+    mesh_view: glow::UniformLocation,
     mesh_color: glow::UniformLocation,
     mesh_eye: glow::UniformLocation,
     mesh_flat: glow::UniformLocation,
@@ -197,7 +251,14 @@ pub struct GlRenderer {
     mesh_alpha_cutoff: glow::UniformLocation,
     mesh_mask: glow::UniformLocation,
     mesh_mask_channel: glow::UniformLocation,
+    mesh_env_map: glow::UniformLocation,
+    mesh_env_mode: glow::UniformLocation,
     mesh_color_scale: glow::UniformLocation,
+    mesh_frag_on: glow::UniformLocation,
+    mesh_light_amb: glow::UniformLocation,
+    mesh_light_dif: glow::UniformLocation,
+    mesh_light_vec: glow::UniformLocation,
+    mesh_light_s0: glow::UniformLocation,
     mesh_unlit: glow::UniformLocation,
     line_prog: glow::Program,
     line_mvp: glow::UniformLocation,
@@ -207,6 +268,7 @@ pub struct GlRenderer {
     bg_vao: glow::VertexArray,
     mesh: Option<Buffers>,
     groups: Vec<GpuGroup>,
+    vis_overrides: std::collections::HashMap<String, bool>,
     lines: Option<Buffers>,
     axes: Option<Buffers>,
     mesh_color_value: [f32; 3],
@@ -247,6 +309,7 @@ impl GlRenderer {
             Ok(Self {
                 mesh_mvp: uniform(&gl, mesh_prog, "u_mvp")?,
                 mesh_model: uniform(&gl, mesh_prog, "u_model")?,
+                mesh_view: uniform(&gl, mesh_prog, "u_view")?,
                 mesh_color: uniform(&gl, mesh_prog, "u_color")?,
                 mesh_eye: uniform(&gl, mesh_prog, "u_eye")?,
                 mesh_flat: uniform(&gl, mesh_prog, "u_flat")?,
@@ -256,7 +319,14 @@ impl GlRenderer {
                 mesh_alpha_cutoff: uniform(&gl, mesh_prog, "u_alpha_cutoff")?,
                 mesh_mask: uniform(&gl, mesh_prog, "u_mask")?,
                 mesh_mask_channel: uniform(&gl, mesh_prog, "u_mask_channel")?,
+                mesh_env_map: uniform(&gl, mesh_prog, "u_env_map")?,
+                mesh_env_mode: uniform(&gl, mesh_prog, "u_env_mode")?,
                 mesh_color_scale: uniform(&gl, mesh_prog, "u_color_scale")?,
+                mesh_frag_on: uniform(&gl, mesh_prog, "u_frag_on")?,
+                mesh_light_amb: uniform(&gl, mesh_prog, "u_light_amb")?,
+                mesh_light_dif: uniform(&gl, mesh_prog, "u_light_dif")?,
+                mesh_light_vec: uniform(&gl, mesh_prog, "u_light_vec")?,
+                mesh_light_s0: uniform(&gl, mesh_prog, "u_light_s0")?,
                 mesh_unlit: uniform(&gl, mesh_prog, "u_unlit")?,
                 line_mvp: uniform(&gl, line_prog, "u_mvp")?,
                 line_alpha: uniform(&gl, line_prog, "u_alpha")?,
@@ -267,6 +337,7 @@ impl GlRenderer {
                 bg_vao,
                 mesh: None,
                 groups: Vec::new(),
+                vis_overrides: Default::default(),
                 lines: None,
                 axes: None,
                 mesh_color_value: [0.8, 0.79, 0.76],
@@ -293,40 +364,77 @@ impl GlRenderer {
         self.models.contains_key(key)
     }
 
+    fn build_gpu_group(&self, group: &crate::render::mesh::MeshGroup, keep_clear_texels: bool, hide_default_mat: bool) -> GpuGroup {
+        let texture = group
+            .texture_path
+            .as_deref()
+            .and_then(|path| self.load_texture(path, group.wrap).ok());
+        // Opaque actor meshes with no alpha test or mask keep clear texels (e.g. colored Tockle eyes, monster faces).
+        let no_test = keep_clear_texels && group.blend == Blend::Opaque && group.alpha_cutoff == 0.0 && group.mask_path.is_none();
+        let env = group
+            .env_path
+            .as_deref()
+            .and_then(|path| self.load_texture(path, [Wrap::Clamp; 2]).ok());
+        let env_mode = if env.is_some() { group.env_mode.code() } else { 0.0 };
+        GpuGroup {
+            node: group.node.clone(),
+            texture,
+            color: group.color,
+            blend: group.blend,
+            alpha_cutoff: if no_test { -1.0 } else { group.alpha_cutoff },
+            // untextured leftovers (ground-shadow decals the exporter could not texture) draw as white squares;
+            // untextured draws coloured by their vertices (sky glow spheres behind cloud layers, x004_001a) are real
+            hidden: group.hidden
+                || (hide_default_mat && texture.is_none() && group.material == "default_mat" && group.color_scale <= 0.0),
+            mask: group.mask_path.as_deref().and_then(|path| self.load_texture(path, [Wrap::Repeat; 2]).ok()),
+            mask_channel: group.mask_channel.code(),
+            env,
+            env_mode,
+            color_scale: group.color_scale,
+            frag_light: group.frag_light,
+            priority: group.priority,
+            index_start: group.index_start as i32,
+            index_count: group.index_count as i32,
+        }
+    }
+
+    fn fallback_group(mesh: &Mesh) -> GpuGroup {
+        GpuGroup {
+            node: String::new(),
+            texture: None,
+            color: mesh.color,
+            blend: Blend::Opaque,
+            alpha_cutoff: 0.0,
+            hidden: false,
+            mask: None,
+            mask_channel: 0.0,
+            env: None,
+            env_mode: 0.0,
+            color_scale: 0.0,
+            frag_light: None,
+            priority: 0,
+            index_start: 0,
+            index_count: mesh.indices.len() as i32,
+        }
+    }
+
+    pub fn set_vis_overrides(&mut self, vis: Option<&std::collections::HashMap<String, bool>>) {
+        self.vis_overrides.clear();
+        if let Some(map) = vis {
+            self.vis_overrides.extend(map.iter().map(|(k, &v)| (k.clone(), v)));
+        }
+    }
+
     /// Uploads a model that is drawn at several positions (see `set_instances`).
     pub fn upload_model(&mut self, key: &str, mesh: &Mesh) -> Result<(), String> {
         let buffers = self.upload_mesh(&mesh.vertices, &mesh.indices)?;
-        let mut groups = Vec::new();
-        for group in &mesh.groups {
-            let texture = group.texture_path.as_deref().and_then(|path| self.load_texture(path, group.wrap).ok());
-            let texture_missing = texture.is_none();
-            groups.push(GpuGroup {
-                texture,
-                color: group.color,
-                blend: group.blend,
-                alpha_cutoff: group.alpha_cutoff,
-                // untextured leftovers (ground-shadow decals the exporter could not texture) draw as white squares
-                hidden: group.hidden || (texture_missing && group.material == "default_mat"),
-                mask: group.mask_path.as_deref().and_then(|path| self.load_texture(path, [Wrap::Repeat; 2]).ok()),
-                mask_channel: group.mask_channel.code(),
-                color_scale: group.color_scale,
-                index_start: group.index_start as i32,
-                index_count: group.index_count as i32,
-            });
-        }
+        let mut groups: Vec<GpuGroup> = mesh
+            .groups
+            .iter()
+            .map(|g| self.build_gpu_group(g, true, true))
+            .collect();
         if groups.is_empty() {
-            groups.push(GpuGroup {
-                texture: None,
-                color: mesh.color,
-                blend: Blend::Opaque,
-                alpha_cutoff: 0.0,
-                hidden: false,
-                mask: None,
-                mask_channel: 0.0,
-                color_scale: 0.0,
-                index_start: 0,
-                index_count: mesh.indices.len() as i32,
-            });
+            groups.push(Self::fallback_group(mesh));
         }
         self.models.insert(key.to_string(), (buffers, groups));
         Ok(())
@@ -349,50 +457,25 @@ impl GlRenderer {
                 old.destroy(&self.gl);
             }
             for group in self.groups.drain(..) {
-                for tex in [group.texture, group.mask].into_iter().flatten() {
+                for tex in [group.texture, group.mask, group.env].into_iter().flatten() {
                     self.gl.delete_texture(tex);
                 }
             }
             self.mesh = Some(self.upload_mesh(&mesh.vertices, &mesh.indices)?);
-            for group in &mesh.groups {
-                let texture = group
-                    .texture_path
-                    .as_deref()
-                    .and_then(|path| self.load_texture(path, group.wrap).ok());
-                // a single model on show (not instanced map props, whose ground-shadow decals need the cut):
-                // a draw with no alpha test and no blending keeps clear texels (monster faces); -1 = no test
-                let no_test = self.keep_clear_texels && group.blend == Blend::Opaque && group.alpha_cutoff == 0.0 && group.mask_path.is_none();
-                self.groups.push(GpuGroup {
-                    texture,
-                    color: group.color,
-                    blend: group.blend,
-                    alpha_cutoff: if no_test { -1.0 } else { group.alpha_cutoff },
-                    hidden: group.hidden || (!self.keep_clear_texels && texture.is_none() && group.material == "default_mat"),
-                    mask: group.mask_path.as_deref().and_then(|path| self.load_texture(path, [Wrap::Repeat; 2]).ok()),
-                    mask_channel: group.mask_channel.code(),
-                    color_scale: group.color_scale,
-                    index_start: group.index_start as i32,
-                    index_count: group.index_count as i32,
-                });
-            }
+            let keep_clear = self.keep_clear_texels;
+            self.groups = mesh
+                .groups
+                .iter()
+                .map(|g| self.build_gpu_group(g, keep_clear, !keep_clear))
+                .collect();
             if self.groups.is_empty() {
-                self.groups.push(GpuGroup {
-                    texture: None,
-                    color: mesh.color,
-                    blend: Blend::Opaque,
-                    alpha_cutoff: 0.0,
-                    hidden: false,
-                    mask: None,
-                    mask_channel: 0.0,
-                    color_scale: 0.0,
-                    index_start: 0,
-                    index_count: mesh.indices.len() as i32,
-                });
+                self.groups.push(Self::fallback_group(mesh));
             }
             let (grid, axes) = self.grid_geometry(&mesh.bounds);
             self.lines = Some(self.upload_vertices(&grid, &[])?);
             self.axes = Some(self.upload_vertices(&axes, &[])?);
         }
+        self.vis_overrides.clear();
         self.mesh_label = mesh.name.clone();
         self.mesh_color_value = mesh.color;
         self.uploaded_id = id;
@@ -438,7 +521,6 @@ impl GlRenderer {
                 vao,
                 vbo,
                 ebo,
-                index_count: indices.len() as i32,
                 vertex_count: (data.len() / STRIDE) as i32,
             })
         }
@@ -460,12 +542,12 @@ impl GlRenderer {
             self.gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR_MIPMAP_LINEAR as i32,
+                glow::NEAREST as i32,
             );
             self.gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
+                glow::NEAREST as i32,
             );
             self.gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
@@ -488,7 +570,6 @@ impl GlRenderer {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(Some(image.as_raw())),
             );
-            self.gl.generate_mipmap(glow::TEXTURE_2D);
             self.gl.bind_texture(glow::TEXTURE_2D, None);
             Ok(texture)
         }
@@ -517,7 +598,6 @@ impl GlRenderer {
                 vao,
                 vbo,
                 ebo,
-                index_count: indices.len() as i32,
                 vertex_count: (data.len() / 6) as i32,
             })
         }
@@ -558,18 +638,38 @@ impl GlRenderer {
 
     /// Draw every group of one model (opaque first, then see-through) with the uniforms already set.
     /// Returns the index count drawn.
-    fn draw_groups(&self, gl: &glow::Context, buffers: &Buffers, groups: &[GpuGroup], opts: &RenderOptions) -> i32 {
+    fn draw_groups(
+        &self,
+        gl: &glow::Context,
+        buffers: &Buffers,
+        groups: &[GpuGroup],
+        opts: &RenderOptions,
+        vis: Option<&std::collections::HashMap<String, bool>>,
+    ) -> i32 {
         unsafe {
                     gl.bind_vertex_array(Some(buffers.vao));
                     gl.uniform_1_i32(Some(&self.mesh_texture), 0);
+                    gl.uniform_1_i32(Some(&self.mesh_mask), 1);
+                    gl.uniform_1_i32(Some(&self.mesh_env_map), 2);
                     let mut drawn = 0i32;
                     // the game's order: opaque first, then see-through draws without depth writes
                     let passes = [Blend::Opaque, Blend::Alpha, Blend::Multiply, Blend::Additive];
-                    for (pass, group) in passes
-                        .iter()
-                        .flat_map(|pass| groups.iter().filter(move |g| g.blend == *pass).map(move |g| (*pass, g)))
+                    // inside a pass the game's mesh priority decides the order (stable: file order otherwise)
+                    let mut ordered: Vec<(Blend, &GpuGroup)> = Vec::with_capacity(groups.len());
+                    for pass in passes {
+                        let start = ordered.len();
+                        ordered.extend(groups.iter().filter(|g| g.blend == pass).map(|g| (pass, g)));
+                        if pass != Blend::Opaque {
+                            ordered[start..].sort_by_key(|(_, g)| g.priority);
+                        }
+                    }
+                    for (pass, group) in ordered
                     {
-                        if group.index_count <= 0 || (group.hidden && !opts.show_hidden) {
+                        let hidden = vis
+                            .filter(|_| !group.node.is_empty())
+                            .and_then(|map| map.get(&group.node).map(|&v| !v))
+                            .unwrap_or(group.hidden);
+                        if group.index_count <= 0 || (hidden && !opts.show_hidden) {
                             continue;
                         }
                         match pass {
@@ -596,18 +696,40 @@ impl GlRenderer {
                         let unlit = matches!(pass, Blend::Additive | Blend::Multiply) && !opts.wireframe;
                         gl.uniform_1_f32(Some(&self.mesh_unlit), if unlit { 1.0 } else { 0.0 });
                         gl.uniform_1_f32(Some(&self.mesh_alpha_cutoff), group.alpha_cutoff);
-                        gl.uniform_1_i32(Some(&self.mesh_mask), 1);
                         // flat shading / wireframe inspect geometry, so they keep the viewer's own light
                         let baked = if opts.flat || opts.wireframe { 0.0 } else { group.color_scale };
                         gl.uniform_1_f32(Some(&self.mesh_color_scale), baked);
+                        match group.frag_light.filter(|_| baked > 0.0) {
+                            Some(fl) => {
+                                gl.uniform_1_f32(Some(&self.mesh_frag_on), 1.0);
+                                gl.uniform_3_f32(Some(&self.mesh_light_amb), fl.ambient[0], fl.ambient[1], fl.ambient[2]);
+                                gl.uniform_3_f32(Some(&self.mesh_light_dif), fl.diffuse[0], fl.diffuse[1], fl.diffuse[2]);
+                                gl.uniform_4_f32(
+                                    Some(&self.mesh_light_vec),
+                                    fl.vec[0],
+                                    fl.vec[1],
+                                    fl.vec[2],
+                                    if fl.point { 1.0 } else { 0.0 },
+                                );
+                                gl.uniform_1_f32(Some(&self.mesh_light_s0), fl.stage0_scale);
+                            }
+                            None => gl.uniform_1_f32(Some(&self.mesh_frag_on), 0.0),
+                        }
                         match group.mask {
                             Some(mask) => {
                                 gl.active_texture(glow::TEXTURE1);
                                 gl.bind_texture(glow::TEXTURE_2D, Some(mask));
-                                gl.active_texture(glow::TEXTURE0);
                                 gl.uniform_1_f32(Some(&self.mesh_mask_channel), group.mask_channel);
                             }
                             None => gl.uniform_1_f32(Some(&self.mesh_mask_channel), 0.0),
+                        }
+                        match group.env {
+                            Some(env) if !opts.wireframe => {
+                                gl.active_texture(glow::TEXTURE2);
+                                gl.bind_texture(glow::TEXTURE_2D, Some(env));
+                                gl.uniform_1_f32(Some(&self.mesh_env_mode), group.env_mode);
+                            }
+                            _ => gl.uniform_1_f32(Some(&self.mesh_env_mode), 0.0),
                         }
                         gl.uniform_3_f32(
                             Some(&self.mesh_color),
@@ -615,10 +737,10 @@ impl GlRenderer {
                             group.color[1],
                             group.color[2],
                         );
+                        gl.active_texture(glow::TEXTURE0);
                         match group.texture {
                             Some(tex) => {
                                 gl.uniform_1_f32(Some(&self.mesh_use_texture), 1.0);
-                                gl.active_texture(glow::TEXTURE0);
                                 gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                             }
                             None => {
@@ -699,6 +821,7 @@ impl GlRenderer {
                 gl.uniform_matrix_4_f32_slice(Some(&self.mesh_mvp), false, &mvp.0);
                 let model = crate::math::Mat4::identity();
                 gl.uniform_matrix_4_f32_slice(Some(&self.mesh_model), false, &model.0);
+                gl.uniform_matrix_4_f32_slice(Some(&self.mesh_view), false, &view.0);
                 gl.uniform_3_f32(Some(&self.mesh_eye), eye.x, eye.y, eye.z);
                 let color = self.mesh_color_value;
                 gl.uniform_3_f32(Some(&self.mesh_color), color[0], color[1], color[2]);
@@ -711,7 +834,7 @@ impl GlRenderer {
                     glow::FRONT_AND_BACK,
                     if opts.wireframe { glow::LINE } else { glow::FILL },
                 );
-                let drawn = self.draw_groups(&gl, b, &self.groups, opts);
+                let drawn = self.draw_groups(&gl, b, &self.groups, opts, Some(&self.vis_overrides));
                 self.last_drawn = (drawn / 3).max(0) as usize;
                 gl.depth_mask(true);
                 // actors and other placed models: same program, a model matrix per instance
@@ -721,7 +844,7 @@ impl GlRenderer {
                     let placed = mvp.mul(model);
                     gl.uniform_matrix_4_f32_slice(Some(&self.mesh_mvp), false, &placed.0);
                     gl.uniform_matrix_4_f32_slice(Some(&self.mesh_model), false, &model.0);
-                    self.draw_groups(&gl, buffers, groups, opts);
+                    self.draw_groups(&gl, buffers, groups, opts, None);
                     gl.depth_mask(true);
                 }
                 gl.uniform_matrix_4_f32_slice(Some(&self.mesh_mvp), false, &mvp.0);

@@ -95,13 +95,65 @@ def steps(lines: list[str], span, indent: int) -> list[dict]:
     return out
 
 
+def function_span(lines: list[str], event: str) -> tuple[int, int]:
+    """(start_line, end_line) of `function <event>(` in the decompiled script."""
+    head = re.compile(r"^    function (\w+)\(")
+    start = next((i for i, l in enumerate(lines) if (m := head.match(l)) and m.group(1) == event), None)
+    if start is None:
+        raise SystemExit(f"event {event} is not in this script")
+    end = start + 1
+    while end < len(lines) and not head.match(lines[end]):
+        end += 1
+    return start, end
+
+
+COND_RE = re.compile(r"^(\s*(?:\}\s*else\s+)?if\s*\()(.+)(\)\s*\{\s*)$")
+BLOCK_RE = re.compile(r'^(\s*IEChangeBlock\(")([^"]*)("\);\s*)$')
+
+
+def flow_items(lines: list[str], start: int, end: int) -> list[dict]:
+    """Editable `if (...)` / `else if (...)` conditions and `IEChangeBlock("...")` calls in the event."""
+    out: list[dict] = []
+    for i in range(start + 1, end):
+        raw = lines[i]
+        m = COND_RE.match(raw)
+        if m:
+            is_else = "else" in m.group(1)
+            out.append({
+                "kind": "cond",
+                "line": i,
+                "is_else": is_else,
+                "expr": m.group(2).strip(),
+                "indent": len(raw) - len(raw.lstrip()),
+            })
+            continue
+        m = BLOCK_RE.match(raw)
+        if m:
+            out.append({
+                "kind": "block",
+                "line": i,
+                "label": m.group(2),
+                "indent": len(raw) - len(raw.lstrip()),
+            })
+            continue
+        if raw.strip() == "} else {":
+            out.append({
+                "kind": "else",
+                "line": i,
+                "indent": len(raw) - len(raw.lstrip()),
+            })
+    return out
+
+
 def show(area: str, event: str) -> dict:
     path = source(area)
     lines = path.read_text(encoding="utf8", errors="replace").splitlines()
     loc = locate(lines, event)
+    start, end = function_span(lines, event)
     return {
         "area": area, "event": event, "asks": loc["yes"] is not None, "has_no": loc["no"] is not None,
         "yes": steps(lines, loc["yes"], loc["indent"]), "no": steps(lines, loc["no"], loc["indent"]),
+        "flow": flow_items(lines, start, end),
         "edited": path.parent == EDITS, "line": loc["start"] + 1,
     }
 
@@ -127,6 +179,26 @@ def edit(area: str, event: str, ops: list[dict], stage: bool, mod: Path | None) 
     path = source(area)
     lines = path.read_text(encoding="utf8", errors="replace").splitlines()
     for op in ops:
+        if op["op"] == "set_cond":
+            idx = int(op["line"])
+            expr = str(op.get("expr") or "").strip()
+            if not expr or "\n" in expr or "\r" in expr:
+                raise SystemExit("condition expression cannot be empty or multi-line")
+            m = COND_RE.match(lines[idx])
+            if not m:
+                raise SystemExit(f"line {idx + 1} is not an if/else-if condition")
+            lines[idx] = f"{m.group(1)}{expr}{m.group(3)}"
+            continue
+        if op["op"] == "set_block":
+            idx = int(op["line"])
+            label = str(op.get("label") or "")
+            if '"' in label or "\n" in label or "\r" in label:
+                raise SystemExit("block label cannot contain quotes or newlines")
+            m = BLOCK_RE.match(lines[idx])
+            if not m:
+                raise SystemExit(f"line {idx + 1} is not an IEChangeBlock call")
+            lines[idx] = f"{m.group(1)}{label}{m.group(3)}"
+            continue
         loc = locate(lines, event)
         span = loc[op["branch"]]
         if span is None:

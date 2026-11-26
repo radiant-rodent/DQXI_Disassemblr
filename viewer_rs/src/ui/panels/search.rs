@@ -78,7 +78,6 @@ pub struct SearchPanel {
     totals: Vec<(&'static str, usize)>,
     elapsed_ms: f32,
     pub dirty: bool,
-    request: Option<String>,
 }
 
 impl Default for SearchPanel {
@@ -90,7 +89,6 @@ impl Default for SearchPanel {
             totals: Vec::new(),
             elapsed_ms: 0.0,
             dirty: false,
-            request: None,
         }
     }
 }

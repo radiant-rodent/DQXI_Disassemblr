@@ -164,11 +164,18 @@ class MeshGeometry:
     # per vertex min(rgb * stage-0 scale, 1), then times `color_scale` (stage-1 scale)
     vertex_rgb: list[tuple[float, float, float]] = field(default_factory=list)
     color_scale: float = 1.0
+    # the game's per-pixel light (FragmentPrimaryColor) this draw multiplies in, from the BCH's own scene light
+    # set: (ambient rgb, diffuse rgb, kind 0 = directional / 1 = point, direction or position, stage-0 scale).
+    # When set, `vertex_rgb` holds the raw vertex colour and the viewer computes clamp(light * rgb * s0).
+    frag_light: tuple | None = None
     # sampler wrap of the colour texture along U and V: "repeat", "mirror" or "clamp"
     # (mirrored halves of faces/bodies use negative U and need "mirror")
     wrap: tuple[str, str] = ("repeat", "repeat")
     # hidden by default in game (e.g. alternate hand poses L_Hand02..05)
     hidden: bool = False
+    # the game's draw priority inside its layer (H3D mesh priority): translucent draws without depth writes are
+    # drawn in this order (x004 cloud rings: outermost ring 0 .. innermost 6)
+    priority: int = 0
     node_name: str = ""
     vbo_abs: int = 0
     stride: int = 0
@@ -821,6 +828,7 @@ class BchParser:
             seen = set()
             for mesh in meshes:
                 key = (
+                    mesh.node_name.removesuffix("_Outline"),
                     tuple(round(c, 4) for p in mesh.positions for c in p),
                     tuple(mesh.indices),
                 )
@@ -877,6 +885,48 @@ class BchParser:
         if len(parsed) == 2 and not any(src == "Previous" for src, _ in parsed[1]):
             parsed = parsed[1:]
         return [arg for stage in parsed for arg in stage]
+
+    @classmethod
+    def _frag_light(cls, entry: dict, scales: list[float]) -> tuple | None:
+        """The scene light a draw's colour combiner reads as FragmentPrimaryColor (per-pixel lighting), or None.
+        Backgrounds keep their lights in the BCH (light set #0 24h, #1 chara, #2 the area's own); the game uses
+        the stored colours (RAM check, x004_001a). Several lights in a set are summed (first one's geometry)."""
+        ops = entry.get("tev_color_ops") or []
+        if not entry.get("frag_light") or ("FragmentPrimaryColor", "Color") not in cls._tev_inputs(ops):
+            return None
+        lights = entry.get("lights") or []
+        if not lights:
+            return None
+        amb = [min(sum(l["ambient"][k] for l in lights) / 255.0, 1.0) for k in range(3)]
+        dif = [min(sum(l["diffuse"][k] for l in lights) / 255.0, 1.0) for k in range(3)]
+        first = lights[0]
+        point = first.get("type") == "FragmentPoint"
+        vec = first.get("position") if point else first.get("direction")
+        s0_reads = bool(ops) and ("FragmentPrimaryColor", "Color") in cls._tev_inputs(ops[:1])
+        s0 = scales[0] if s0_reads else 1.0
+        return (tuple(amb), tuple(dif), 1 if point else 0, tuple(vec or (0.0, -1.0, 0.0)), s0)
+
+    @classmethod
+    def _const_tint(cls, entry: dict) -> tuple[float, float, float] | None:
+        """RGB factor the material's constant colours add to the draw: product of the `tev_const` colour of every
+        Modulate stage that reads Constant:Color (stage 0 only when stage 1 reads Previous). Shadows multiply by
+        black, light shafts / fire by orange, the x004 cloud layers by purples. None when white or unknown."""
+        consts = entry.get("tev_const") or []
+        stages = (entry.get("tev_color_ops") or [])[:2]
+        if not consts or not stages:
+            return None
+        used = list(range(len(stages)))
+        if len(stages) == 2 and "Previous" not in stages[1].partition("(")[2]:
+            used = [1]
+        tint = [1.0, 1.0, 1.0]
+        for i in used:
+            op, _, rest = stages[i].partition("(")
+            if op != "Modulate" or i >= len(consts):
+                continue
+            args = [tuple((a.split(":") + [""])[:2]) for a in rest.rstrip(")").split(",")][:2]
+            if ("Constant", "Color") in args:
+                tint = [t * c / 255.0 for t, c in zip(tint, consts[i][:3])]
+        return None if all(t >= 0.999 for t in tint) else (tint[0], tint[1], tint[2])
 
     @staticmethod
     def _unit_uv_set(entry: dict, unit: int) -> int:
@@ -964,22 +1014,51 @@ class BchParser:
             scales = [{"One": 1.0, "Two": 2.0, "Four": 4.0}.get(x, 1.0) for x in entry.get("tev_scale") or []] + [1.0, 1.0]
             stage0_reads = len(colour_ops) > 0 and ("PrimaryColor", "Color") in self._tev_inputs(colour_ops[:1])
             reads_vertex_rgb = ("PrimaryColor", "Color") in self._tev_inputs(colour_ops)
+            light = self._frag_light(entry, scales)
             if (reads_vertex_rgb and len(mesh.colors) == len(mesh.positions)
                     and not mesh.texture_name.endswith("_composite.png")):
                 # the GPU clamps every stage to 0..1: stage 0 = min(rgb * s0, 1), stage 1 scales by s1
                 pre = scales[0] if stage0_reads else 1.0
-                mesh.vertex_rgb = [tuple(min(max(c[k] * pre, 0.0), 1.0) for k in range(3)) for c in mesh.colors]
+                if light:
+                    # the light is multiplied in stage 0 too: keep the raw colour, the viewer clamps light * rgb * s0
+                    mesh.vertex_rgb = [tuple(min(max(c[k], 0.0), 1.0) for k in range(3)) for c in mesh.colors]
+                else:
+                    mesh.vertex_rgb = [tuple(min(max(c[k] * pre, 0.0), 1.0) for k in range(3)) for c in mesh.colors]
                 mesh.color_scale = scales[1] if len(colour_ops) > 1 else 1.0
+                mesh.frag_light = light
+            elif light and mesh.positions and not mesh.texture_name.endswith("_composite.png"):
+                mesh.vertex_rgb = [(1.0, 1.0, 1.0)] * len(mesh.positions)
+                mesh.color_scale = scales[1] if len(colour_ops) > 1 else 1.0
+                mesh.frag_light = light
+            tint = self._const_tint(entry)
+            if tint and mesh.positions and not mesh.texture_name.endswith("_composite.png"):
+                # constant colours are per material: fold them into the per-vertex colour the viewer multiplies in
+                if mesh.vertex_rgb:
+                    mesh.vertex_rgb = [tuple(v[k] * tint[k] for k in range(3)) for v in mesh.vertex_rgb]
+                else:
+                    mesh.vertex_rgb = [tint] * len(mesh.positions)
+                    mesh.color_scale = scales[1] if len(colour_ops) > 1 else 1.0
             reads_vertex_alpha = ("PrimaryColor", "Alpha") in self._tev_inputs(entry.get("tev_alpha_ops") or [])
             if (reads_vertex_alpha and mesh.blend != "opaque" and len(mesh.colors) == len(mesh.positions)
                     and any(c[3] < 0.999 for c in mesh.colors)):
                 mesh.vertex_alpha = [max(0.0, min(1.0, c[3])) for c in mesh.colors]
+            elif (reads_vertex_alpha and mesh.blend == "alpha" and len(mesh.colors) == len(mesh.positions)
+                    and all(c[3] > 0.999 and abs(c[0] - c[1]) < 0.01 and abs(c[1] - c[2]) < 0.01 for c in mesh.colors)
+                    and min(c[0] for c in mesh.colors) < 0.02 < max(c[0] for c in mesh.colors)):
+                # fade bands stored as a grey vertex ramp with alpha 255 (x004 cloud rings: black rows at the ring's
+                # top and bottom edge). The game shows them fading out, not as dark bands: the grey is the fade.
+                mesh.vertex_alpha = [max(0.0, min(1.0, c[0])) for c in mesh.colors]
+            if mesh.vertex_rgb and mesh.material_name == "default_mat":
+                # untextured but coloured (sky glow spheres): its own material, so its blend mode and scale are not
+                # merged with the other default_mat draws of the file (the viewer hides colourless default_mat draws)
+                mesh.material_name = f"Material_{index}"
             mesh.node_name = entry.get("node", "")
             mesh.hidden = not entry.get("visible", True) or self._is_alternate_variant(mesh.node_name)
             test = entry.get("alpha_test", "")
             func, _, ref = test.partition(",")
             if func in ("Greater", "GreaterOrEqual") and ref.isdigit():
                 mesh.alpha_cutoff = int(ref) / 255.0
+            mesh.priority = int(entry.get("priority", 0) or 0)
 
     def _apply_bone_placement(self, meshes: list[MeshGeometry]) -> None:
         """Moves rigid/unskinned draws from bone space into model space.
@@ -1358,11 +1437,17 @@ def export_obj(target: MeshGeometry | BchModel, texture_name: str = "") -> tuple
             mtl_lines.append("  dqxi_hidden 1")
         if m.vertex_rgb and m.color_scale != 1.0:
             mtl_lines.append(f"  dqxi_color_scale {m.color_scale:g}")
+        if m.vertex_rgb and m.frag_light:
+            amb, dif, kind, vec, s0 = m.frag_light
+            mtl_lines.append("  dqxi_frag_light " + " ".join(f"{x:.4f}" for x in (*amb, *dif)) + f" {kind} "
+                             + " ".join(f"{x:.4f}" for x in vec) + f" {s0:g}")
         if m.mask_texture:
             mtl_lines.append(f"  dqxi_mask_map {m.mask_texture}")
             mtl_lines.append(f"  dqxi_mask_channel {m.mask_channel}")
         if m.blend != "opaque":
             mtl_lines.append(f"  dqxi_blend {m.blend}")
+            if m.priority:
+                mtl_lines.append(f"  dqxi_priority {m.priority}")
         if m.alpha_cutoff:
             mtl_lines.append(f"  dqxi_alpha_cutoff {m.alpha_cutoff:.3f}")
         if tex and tuple(m.wrap) != ("repeat", "repeat"):
@@ -1530,7 +1615,9 @@ def export_gltf(target: MeshGeometry | BchModel, texture_name: str = "") -> tupl
             prim["attributes"]["TEXCOORD_1"] = len(accessors) - 1
         if len(m.vertex_alpha) == len(m.positions) or len(m.vertex_rgb) == len(m.positions):
             # glTF multiplies COLOR_0 into base colour and alpha (no >1 brightening: clamp)
-            rgb = [tuple(min(c * m.color_scale, 1.0) for c in v) for v in m.vertex_rgb] or [(1.0, 1.0, 1.0)] * len(m.positions)
+            # glTF has no scene light: lit draws keep the stage-0 scale as before (light counted as white)
+            pre = m.frag_light[4] if m.frag_light else 1.0
+            rgb = [tuple(min(min(c * pre, 1.0) * m.color_scale, 1.0) for c in v) for v in m.vertex_rgb] or [(1.0, 1.0, 1.0)] * len(m.positions)
             alpha = m.vertex_alpha or [1.0] * len(m.positions)
             colour_floats = [f for (r, g, b), a in zip(rgb, alpha) for f in (r, g, b, a)]
             colour_bytes = struct.pack(f"<{len(colour_floats)}f", *colour_floats)

@@ -67,6 +67,25 @@ def room_name(level: str) -> str:
     return f"area {sub}" if sub.isdigit() else level
 
 
+def room_donors(map_names: list[str]) -> dict[str, list[str]]:
+    """Levels without a room of their own name the map whose room they use in their syscmn/level_map row:
+    u16 map ids at +0x0E and +0x10 (0xFFFF = none). Campsites point at the shared camp rooms x001_0NN, story versions
+    at their 'a' level (b002_001c -> b002_001a), small rooms at shared x002_* rooms. Agrees with all 263 sibling guesses."""
+    import struct
+
+    raw = (ROOT / "game_data" / "packs" / "syscmn" / "level_map.bxon").read_bytes()
+    out: dict[str, list[str]] = {}
+    for i, name in enumerate(map_names):
+        base = 0x2C + i * 28
+        if not name or base + 28 > len(raw):
+            continue
+        ids = struct.unpack_from("<HH", raw, base + 0x0E)
+        found = [map_names[d] for d in ids if d != 0xFFFF and d < len(map_names) and map_names[d] and map_names[d] != name]
+        if found:
+            out[name] = list(dict.fromkeys(found))
+    return out
+
+
 def background_obj(level: str, bch: str | None) -> bool:
     if not bch:
         return False
@@ -100,11 +119,23 @@ def main() -> int:
                 speakers.setdefault((region, int(m.group(1))), plain(e["text"]))
     english = english_names(set(speakers.values()))
 
+
     scenes: dict[str, dict] = {}
     for path in sorted(MAPS.glob("*/scene.json")):
         scenes[path.parent.name] = json.loads(path.read_text(encoding="utf-8"))
 
     own_geo = {m: background_obj(m, s.get("background_bch")) for m, s in scenes.items()}
+    donors = room_donors(map_names)
+
+    def room_of(m: str) -> str | None:
+        """The level whose background mesh the game shows for `m`: its own, else the level_map donor chain."""
+        seen = set()
+        while m and m not in seen:
+            seen.add(m)
+            if own_geo.get(m):
+                return m
+            m = next((d for d in donors.get(m, ()) if own_geo.get(d) or donors.get(d)), None)
+        return None
 
     # exits: who leads into whom
     entered_from: dict[str, list[str]] = defaultdict(list)
@@ -130,10 +161,14 @@ def main() -> int:
                 if sib != m and own_geo.get(sib):
                     geometry = sib
                     break
+        if geometry is None:
+            # campsites, shared small rooms, ... (level_map donor; a sibling with a room of its own wins: b005_112b)
+            geometry = room_of(m)
         region = regions.get(m, -1)
         chars = talks.get("regions", {}).get(str(region + 1), {}).get("characters", {})
         kinds: Counter = Counter()
         names: list[str] = []
+        actor_names: dict[str, str] = {}
         for o in s.get("objects", []):
             kinds[o.get("kind")] += 1
             if o.get("kind") != "actor":
@@ -145,6 +180,7 @@ def main() -> int:
             name = speakers.get((region + 1, ident)) if ident is not None else None
             if name:
                 name = english.get(name, name)
+                actor_names[str(ident)] = name
                 if name not in names:
                     names.append(name)
         objects = sum(v for k, v in kinds.items() if k != "npc")
@@ -188,6 +224,7 @@ def main() -> int:
             "geometry": geometry,
             "empty": empty,
             "characters": names,
+            "actor_names": actor_names,
             "entered_from": sources,
         }
 

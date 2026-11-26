@@ -138,11 +138,13 @@ def bflim_info(data: bytes) -> dict:
     }
 
 
-def _stored_dims(i: dict) -> tuple[int, int, bool]:
-    rot = bool(i["flags"] & 4)
-    w, h = (i["height"], i["width"]) if rot else (i["width"], i["height"])
+def _stored_dims(i: dict) -> tuple[int, int, int]:
+    """Returns (stored_w, stored_h, orient): 0=none, 4=rot90, 8=transpose."""
+    flags = i.get("flags", 0)
+    orient = 8 if (flags & 8) else (4 if (flags & 4) else 0)
+    w, h = (i["height"], i["width"]) if orient else (i["width"], i["height"])
     p2 = lambda n: max(8, 1 << (n - 1).bit_length())  # noqa: E731
-    return p2(w), p2(h), rot
+    return p2(w), p2(h), orient
 
 
 def _etc1_block(word: int) -> np.ndarray:
@@ -458,10 +460,11 @@ def validate_bflim_replacement(orig: bytes, png_path: Path,
             warnings.append(f"{axis} {value} is not a power of two; the PICA200 pads it to the next one")
         if value > 2048:
             errors.append(f"{axis} {value} exceeds the 3DS maximum texture size of 2048")
-    sw, sh, _ = _stored_dims(info)
-    if (sw, sh) != (info["width"], info["height"]):
+    sw, sh, orient = _stored_dims(info)
+    logical_padded = (sh, sw) if orient else (sw, sh)
+    if logical_padded != (info["width"], info["height"]):
         warnings.append(
-            f"stored texture is padded to {sw}x{sh}; the padding shows when UVs leave 0..1"
+            f"stored texture is padded to {logical_padded[0]}x{logical_padded[1]}; the padding shows when UVs leave 0..1"
         )
     mips = bflim_mip_count(orig)
     if mips > 1:
@@ -486,21 +489,19 @@ def decode_bflim(data: bytes) -> tuple[np.ndarray, dict]:
     """Decodes BFLIM bytes into an RGBA uint8 array (H, W, 4) and metadata dictionary."""
     info = bflim_info(data)
     fmt = info["format"]
-    sw, sh, rot = _stored_dims(info)
+    sw, sh, orient = _stored_dims(info)
 
     if fmt in (10, 11):
         rgba = _decode_etc1(data, sw, sh, fmt == 11)
-        if rot:
-            rgba = np.rot90(rgba, 1)
-        return np.ascontiguousarray(rgba[:info["height"], :info["width"]]), info
+    else:
+        if fmt not in FORMATS:
+            raise ValueError(f"Unsupported BFLIM format {fmt}")
+        rgba = decode_tiled(data, sw, sh, FORMATS[fmt][0])
 
-    if fmt not in FORMATS:
-        raise ValueError(f"Unsupported BFLIM format {fmt}")
-
-    rgba = decode_tiled(data, sw, sh, FORMATS[fmt][0])
-
-    if rot:
+    if orient == 4:
         rgba = np.rot90(rgba, 1)
+    elif orient == 8:
+        rgba = np.transpose(rgba, (1, 0, 2))
 
     return np.ascontiguousarray(rgba[:info["height"], :info["width"]]), info
 
@@ -540,12 +541,14 @@ def encode_bflim(
 
     fmt = info_dict["format"]
     name, bpp = FORMATS.get(fmt, ("RGBA8", 32))
-    sw, sh, rot = _stored_dims(info_dict)
+    sw, sh, orient = _stored_dims(info_dict)
 
-    full = np.zeros((sh, sw, 4), np.uint8) if not rot else np.zeros((sw, sh, 4), np.uint8)
+    full = np.zeros((sh, sw, 4), np.uint8) if orient == 0 else np.zeros((sw, sh, 4), np.uint8)
     full[:rgba.shape[0], :rgba.shape[1]] = rgba
-    if rot:
+    if orient == 4:
         full = np.rot90(full, -1)
+    elif orient == 8:
+        full = np.ascontiguousarray(np.transpose(full, (1, 0, 2)))
 
     if name not in _BPP:
         raise ValueError(

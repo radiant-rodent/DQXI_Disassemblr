@@ -46,7 +46,7 @@ def u32(d: bytes, o: int) -> int:
 
 def rel(d: bytes, o: int):
     v = u32(d, o)
-    return None if v == 0 else o + v
+    return None if v == 0 else (o + v) & 0xFFFFFFFF  # offsets are signed: many point backwards
 
 
 def parse_region(region: int):
@@ -97,11 +97,17 @@ def parse_region(region: int):
                             rec = lines_at + 28 * k
                             sp = rel(d, rec + 0x10)
                             tx = rel(d, rec + 0x14)
-                            lines.append({
+                            line = {
                                 "s": by_offset.get((sp, "speaker")) if sp is not None else None,
                                 "e": by_offset.get((tx, "text")) if tx is not None else None,
                                 "k": d[rec + 0x0A],  # 0 end, 1 next line, 3 Yes / No question
-                            })
+                            }
+                            # +0x08: a step without text that opens a service menu. Read from which characters
+                            # carry it (2026-11-21, not decompiled): 7 shop, 8 church (priests, nuns), 9 inn,
+                            # 10 bank, 13 casino prize counter; others (1, 21..24 quests ...) not named yet.
+                            if d[rec + 0x08]:
+                                line["m"] = d[rec + 0x08]
+                            lines.append(line)
                     variants.append(lines)
             talk = {
                 "t": t,

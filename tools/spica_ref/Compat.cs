@@ -138,16 +138,53 @@ static class Compat
     public static void Evaluate(Plan pl, H3DBone[] bones, Matrix4x4[] local, Matrix4x4[] world)
     {
         int nb = bones.Length;
+        var ls = new Vector3[nb];
+        for (int i = 0; i < nb; i++)
+        {
+            var m = local[i];
+            ls[i] = new Vector3(
+                new Vector3(m.M11, m.M12, m.M13).Length(),
+                new Vector3(m.M21, m.M22, m.M23).Length(),
+                new Vector3(m.M31, m.M32, m.M33).Length());
+        }
+        static Matrix4x4 Compensate(Matrix4x4 m, Vector3 sp)
+        {
+            if (sp.X > 1e-6f) { m.M11 /= sp.X; m.M21 /= sp.X; m.M31 /= sp.X; }
+            if (sp.Y > 1e-6f) { m.M12 /= sp.Y; m.M22 /= sp.Y; m.M32 /= sp.Y; }
+            if (sp.Z > 1e-6f) { m.M13 /= sp.Z; m.M23 /= sp.Z; m.M33 /= sp.Z; }
+            return m;
+        }
         for (int i = 0; i < nb; i++)
         {
             int p = pl.Par[i];
-            world[i] = p >= 0 && p < i ? local[i] * world[p] : local[i];
+            if (p >= 0 && p < i)
+            {
+                var loc = (bones[i].Flags & H3DBoneFlags.IsSegmentScaleCompensate) != 0
+                    ? Compensate(local[i], ls[p])
+                    : local[i];
+                world[i] = loc * world[p];
+            }
+            else
+            {
+                world[i] = local[i];
+            }
         }
         for (int i = 0; i < nb; i++)
         {
             if (pl.Final[i]) continue;
             int p = pl.Par[i];
-            var w0 = p >= 0 && p < i ? local[i] * world[p] : local[i];
+            Matrix4x4 w0;
+            if (p >= 0 && p < i)
+            {
+                var loc = (bones[i].Flags & H3DBoneFlags.IsSegmentScaleCompensate) != 0
+                    ? Compensate(local[i], ls[p])
+                    : local[i];
+                w0 = loc * world[p];
+            }
+            else
+            {
+                w0 = local[i];
+            }
             var tg = pl.Targets[i];
             if (tg.Count > 0)
             {

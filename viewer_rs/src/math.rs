@@ -44,9 +44,6 @@ impl Vec3 {
             Self::zero()
         }
     }
-    pub fn lerp(self, o: Self, t: f32) -> Self {
-        self.add(o.sub(self).scale(t))
-    }
 }
 
 /// Column-major 4x4 matrix (OpenGL layout).
@@ -107,17 +104,6 @@ impl Mat4 {
         m.0[12] = -s.dot(eye);
         m.0[13] = -u.dot(eye);
         m.0[14] = f.dot(eye);
-        m
-    }
-
-    pub fn from_trs(translation: Vec3, scale: f32) -> Self {
-        let mut m = Mat4::identity();
-        m.0[0] = scale;
-        m.0[5] = scale;
-        m.0[10] = scale;
-        m.0[12] = translation.x;
-        m.0[13] = translation.y;
-        m.0[14] = translation.z;
         m
     }
 }

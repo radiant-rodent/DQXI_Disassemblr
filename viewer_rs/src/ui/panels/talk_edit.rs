@@ -259,7 +259,11 @@ pub fn section(app: &mut ViewerApp, ui: &mut egui::Ui, talks: &Value, region: i3
                         let mut kind = line["kind"].as_u64().unwrap_or(0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(theme::faint_label("speaker"));
-                            ui.add(egui::TextEdit::singleline(&mut speaker).id_salt(("cspeaker", id, t, v, k)).desired_width(110.0).hint_text("none"));
+                            // width follows the name (egui's own auto-grow overshoots while typing)
+                            let font = egui::TextStyle::Body.resolve(ui.style());
+                            let text_w = ui.painter().layout_no_wrap(speaker.clone(), font, theme::TEXT).size().x;
+                            let w = (text_w + 20.0).clamp(80.0, 260.0);
+                            ui.add(egui::TextEdit::singleline(&mut speaker).id_salt(("cspeaker", id, t, v, k)).desired_width(w).clip_text(true).hint_text("none"));
                             ui.label(theme::faint_label("then"));
                             let name = |k: u64| match k {
                                 0 => "the block ends".to_string(),
@@ -475,16 +479,103 @@ fn apply_ops(app: &mut ViewerApp, ops: Value, stage: bool) {
     }
 }
 
-/// Editable "If Yes / If No" lists of an event. Returns false when this event is not the one being edited.
-pub fn event_editor(app: &mut ViewerApp, ui: &mut egui::Ui, area: &str, event: &str) -> bool {
+/// Editable event flow (conditions + say-block targets) and Yes / No answer steps.
+/// `named_blocks` maps each named dialogue block of this character: `(label, preview, lines, conv_idx)`.
+pub fn event_editor(
+    app: &mut ViewerApp,
+    ui: &mut egui::Ui,
+    area: &str,
+    event: &str,
+    region: i32,
+    actor_id: i64,
+    named_blocks: &[(String, String, Vec<(usize, Option<usize>, u64)>, usize)],
+) -> bool {
     let Some(edit) = app.panels.editor.event_edit.clone().filter(|e| e.area == area && e.event == event) else { return false };
     let mut ops: Vec<Value> = Vec::new();
     let mut stage = false;
     let mut close = false;
     let mut reset = false;
     let mut new = edit.new;
-    if edit.data["asks"].as_bool() != Some(true) {
-        ui.label(theme::faint_label("This event has no Yes / No branch of the usual shape; edit it in the script editor."));
+    let mut focus_block: Option<(String, Vec<(usize, Option<usize>, u64)>)> = None;
+
+    let flow = edit.data["flow"].as_array().cloned().unwrap_or_default();
+    if !flow.is_empty() {
+        ui.label(egui::RichText::new("Conditions & Dialogue Blocks").color(theme::INFO).strong().size(11.5));
+        for item in &flow {
+            let kind = item["kind"].as_str().unwrap_or("");
+            let line = item["line"].as_u64().unwrap_or(0) as usize;
+            match kind {
+                "cond" => {
+                    let is_else = item["is_else"].as_bool().unwrap_or(false);
+                    let cur_expr = item["expr"].as_str().unwrap_or("");
+                    let buf_id = ui.make_persistent_id(("ev_cond_buf", area, event, line));
+                    let orig_id = ui.make_persistent_id(("ev_cond_orig", area, event, line));
+                    let prev_orig: String = ui.data(|d| d.get_temp(orig_id).unwrap_or_default());
+                    let mut buf: String = if prev_orig != cur_expr {
+                        cur_expr.to_string()
+                    } else {
+                        ui.data(|d| d.get_temp(buf_id).unwrap_or_else(|| cur_expr.to_string()))
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(if is_else { "else if (" } else { "if (" }).color(theme::INFO).monospace().size(11.5));
+                        let resp = ui.add(egui::TextEdit::singleline(&mut buf).desired_width((ui.available_width() - 75.0).max(110.0)).font(egui::TextStyle::Monospace));
+                        ui.label(egui::RichText::new(")").color(theme::INFO).monospace().size(11.5));
+                        let dirty = buf.trim() != cur_expr;
+                        if ui.add_enabled(dirty, egui::Button::new("Apply").small()).clicked()
+                            || (dirty && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        {
+                            ops.push(json!({"op": "set_cond", "line": line, "expr": buf.trim()}));
+                        }
+                    });
+                    ui.data_mut(|d| {
+                        d.insert_temp(orig_id, cur_expr.to_string());
+                        d.insert_temp(buf_id, buf);
+                    });
+                }
+                "else" => {
+                    ui.label(egui::RichText::new("else").color(theme::INFO).monospace().size(11.5));
+                }
+                "block" => {
+                    let cur_label = item["label"].as_str().unwrap_or("");
+                    let found = named_blocks.iter().find(|(lbl, _, _, _)| lbl == cur_label);
+                    let display = found
+                        .map(|(_, prev, _, _)| if prev.is_empty() { cur_label.to_string() } else { format!("\"{prev}\"") })
+                        .unwrap_or_else(|| cur_label.to_string());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(theme::faint_label("say:"));
+                        if !named_blocks.is_empty() {
+                            egui::ComboBox::from_id_salt(("ev_blk", area, event, line))
+                                .selected_text(display.clone())
+                                .width((ui.available_width() - 88.0).clamp(120.0, 260.0))
+                                .show_ui(ui, |ui| {
+                                    for (lbl, prev, _, ci) in named_blocks {
+                                        let text = if prev.is_empty() {
+                                            format!("Conv {ci} \u{b7} {lbl}")
+                                        } else {
+                                            format!("\"{prev}\"  (Conv {ci})")
+                                        };
+                                        if ui.selectable_label(lbl == cur_label, text).on_hover_text(lbl).clicked() && lbl != cur_label {
+                                            ops.push(json!({"op": "set_block", "line": line, "label": lbl}));
+                                        }
+                                    }
+                                });
+                        } else {
+                            ui.label(egui::RichText::new(display).size(11.5).color(theme::TEXT)).on_hover_text(cur_label);
+                        }
+                        if let Some((lbl, _, lines, ci)) = found {
+                            if ui.small_button("Edit text").on_hover_text(format!("Open block {lbl} in the Dialogue window")).clicked() {
+                                focus_block = Some((format!("Conversation {ci} \u{b7} {lbl}"), lines.clone()));
+                            }
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+        ui.separator();
+    } else if edit.data["asks"].as_bool() != Some(true) {
+        ui.label(theme::faint_label("This event has no Yes / No branch or say blocks; edit it in the script editor."));
     }
     for (branch, title) in [("yes", "If Yes"), ("no", "If No")] {
         if edit.data["asks"].as_bool() != Some(true) {
@@ -563,6 +654,16 @@ pub fn event_editor(app: &mut ViewerApp, ui: &mut egui::Ui, area: &str, event: &
                 Err(err) => e.message = err,
             }
         }
+    }
+    if let Some((title, lines)) = focus_block {
+        app.panels.editor.talk_focus = Some(crate::ui::panels::editor::TalkFocus {
+            actor: (region, actor_id),
+            title,
+            lines,
+            index: 0,
+            page: 0,
+        });
+        app.panels.editor.talk_overlay = true;
     }
     if close {
         app.panels.editor.event_edit = None;

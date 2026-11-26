@@ -74,6 +74,16 @@ def _align(value: int, alignment: int) -> int:
     return (value + alignment - 1) & ~(alignment - 1)
 
 
+def _member_alignment(abs_offset: int, name: str) -> int:
+    """Largest power of two up to 0x80 the member's original offset has (at least 4; textures and fonts 0x80)."""
+    if name.lower().endswith((".bflim", ".bclim", ".bffnt", ".bcfnt", ".bch", ".bcres")):
+        return 0x80
+    align = 4
+    while align < 0x80 and abs_offset % (align * 2) == 0:
+        align *= 2
+    return align
+
+
 def build_sarc(raw: bytes, replacements: dict[str, bytes] | None = None) -> bytes:
     """Rebuilds a SARC, replacing named members (all others keep their bytes)."""
     replacements = {k.lower(): v for k, v in (replacements or {}).items()}
@@ -103,7 +113,11 @@ def build_sarc(raw: bytes, replacements: dict[str, bytes] | None = None) -> byte
         payload = replacements.get(node.name.lower())
         if payload is None:
             payload = archive.raw[archive.data_offset + node.start:archive.data_offset + node.end]
-        while len(body) % 4:
+        # keep each member as aligned as it was: the console reads textures in place (a BFLIM moved from a 128-byte to a
+        # 4-byte boundary showed with every ETC1 block's halves swapped, emulator-proven). The data offset below is
+        # 0x80-aligned, so aligning inside the body is enough.
+        align = _member_alignment(archive.data_offset + node.start, node.name)
+        while len(body) % align:
             body.append(0)
         start = len(body)
         body += payload

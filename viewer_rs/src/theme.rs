@@ -20,16 +20,30 @@ pub const INFO: Color32 = Color32::from_rgb(0x6d, 0xb3, 0xf2);
 pub const WARN: Color32 = Color32::from_rgb(0xe8, 0xa3, 0x3d);
 pub const ERR: Color32 = Color32::from_rgb(0xe8, 0x6a, 0x5b);
 pub const OK: Color32 = Color32::from_rgb(0x5e, 0xc9, 0x8a);
+#[cfg(test)]
 pub const JP_TEXT: Color32 = Color32::from_rgb(0x9f, 0xc7, 0xff);
 pub const BORDER_LIGHT: Color32 = Color32::from_rgb(0x3a, 0x41, 0x50);
 pub const COL_COMMENT: Color32 = Color32::from_rgb(0x6f, 0x7f, 0x95);
 pub const COL_KEYWORD: Color32 = Color32::from_rgb(0xc7, 0x92, 0xea);
-pub const COL_TYPE: Color32 = Color32::from_rgb(0x82, 0xaa, 0xff);
+pub const COL_TYPE: Color32 = Color32::from_rgb(0xff, 0xcb, 0x6b);
 pub const COL_STRING: Color32 = Color32::from_rgb(0xc3, 0xe8, 0x8d);
 pub const COL_NUMBER: Color32 = Color32::from_rgb(0xf7, 0x8c, 0x6c);
 pub const COL_ADDR: Color32 = Color32::from_rgb(0xe8, 0xb8, 0x4b);
 pub const COL_PUNCT: Color32 = Color32::from_rgb(0x88, 0x92, 0xa6);
 pub const MONO: Color32 = Color32::from_rgb(0xc9, 0xd3, 0xe0);
+// code views (see ui/syntax.rs): calls, definitions, fields, globals, operators, preprocessor
+pub const COL_FUNC: Color32 = Color32::from_rgb(0x82, 0xaa, 0xff);
+pub const COL_DEF: Color32 = Color32::from_rgb(0x5f, 0xd7, 0xff);
+pub const COL_FIELD: Color32 = Color32::from_rgb(0xf0, 0x71, 0x78);
+pub const COL_GLOBAL: Color32 = Color32::from_rgb(0xdd, 0xb6, 0xf2);
+pub const COL_OPERATOR: Color32 = Color32::from_rgb(0x89, 0xdd, 0xff);
+pub const COL_PREPROC: Color32 = Color32::from_rgb(0xc3, 0x9a, 0xc9);
+// code view backgrounds: find matches, occurrences of the word under the caret, current line
+pub const CODE_FIND: Color32 = Color32::from_rgba_premultiplied(0x5a, 0x48, 0x10, 0xa0);
+pub const CODE_FIND_CURRENT: Color32 = Color32::from_rgba_premultiplied(0x8a, 0x6d, 0x18, 0xd0);
+pub const CODE_OCCURRENCE: Color32 = Color32::from_rgba_premultiplied(0x2c, 0x3c, 0x58, 0xc0);
+pub const CODE_LINE: Color32 = Color32::from_rgba_premultiplied(0x1c, 0x21, 0x2b, 0xff);
+pub const CODE_BRACKET: Color32 = Color32::from_rgba_premultiplied(0x2e, 0x50, 0x48, 0xd0);
 
 // ---------------------------------------------------------------------------
 // filled controls: readable text on light / saturated backgrounds
@@ -89,10 +103,6 @@ pub fn filled_button(text: impl Into<String>, fill: Color32) -> egui::Button<'st
         .color(text_on(fill))
         .strong();
     egui::Button::new(label).fill(fill)
-}
-
-pub fn accent_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(filled_button(label, ACCENT))
 }
 
 pub fn dim_label(text: impl Into<String>) -> egui::RichText {

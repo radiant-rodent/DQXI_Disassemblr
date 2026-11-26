@@ -14,6 +14,7 @@ pub struct DialogueRow {
     pub en: String,
     pub status: i64,
     pub origin: String,
+    #[allow(dead_code)]
     pub chars: i64,
 }
 
@@ -45,6 +46,7 @@ pub struct Location {
     pub kind: String,
     pub file: String,
     pub entry: String,
+    #[allow(dead_code)]
     pub member: String,
     pub loc: Option<i64>,
     pub category: String,
@@ -52,6 +54,7 @@ pub struct Location {
 
 #[derive(Clone, Debug, Default)]
 pub struct PcRow {
+    #[allow(dead_code)]
     pub id: i64,
     pub file: String,
     pub key: String,
@@ -513,9 +516,12 @@ pub struct GlyphWidth {
 #[derive(Clone, Debug, Default)]
 pub struct GlyphFont {
     pub name: String,
+    #[allow(dead_code)]
     pub line_feed: u16,
     pub height: u8,
+    #[allow(dead_code)]
     pub width: u8,
+    #[allow(dead_code)]
     pub ascent: u8,
     pub default_width: GlyphWidth,
     cmap: HashMap<u32, u16>,
@@ -664,6 +670,7 @@ pub struct Measure {
     pub units: usize,
 }
 
+#[cfg(test)]
 impl Measure {
     pub fn widths(&self) -> Vec<f32> {
         self.pages.iter().flatten().copied().collect()
@@ -671,10 +678,6 @@ impl Measure {
 
     pub fn max_width(&self) -> f32 {
         self.widths().into_iter().fold(0.0, f32::max)
-    }
-
-    pub fn line_count(&self) -> usize {
-        self.pages.iter().map(|p| p.len()).sum()
     }
 }
 
@@ -750,6 +753,7 @@ pub struct TextEntry {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[allow(dead_code)]
 pub struct TextBankDoc {
     pub bank: String,
     pub pack: String,
@@ -845,10 +849,6 @@ impl TextIndex {
 
     pub fn available(&self) -> bool {
         self.loaded && !self.banks.is_empty()
-    }
-
-    pub fn font(&self, name: &str) -> Option<&GlyphFont> {
-        self.fonts.get(name)
     }
 
     /// Font of a bank; falls back to the dialogue font when the declared one

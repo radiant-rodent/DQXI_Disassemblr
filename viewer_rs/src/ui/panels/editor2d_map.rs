@@ -39,7 +39,8 @@ pub struct TileMap {
     pub bg: String,
     pub width: usize,
     pub height: usize,
-    base: (usize, usize),
+    /// columns, rows, origin cell x, origin cell y (16 px cells; the origin is (0, 0) in all but a few maps)
+    base: (usize, usize, usize, usize),
     overlay: (usize, usize, usize, usize),
     pub layers: Vec<Layer>,
     /// per chip: sheet column, sheet row, attribute, animation, flags
@@ -96,7 +97,7 @@ impl TileMap {
             bg: bg.to_string(),
             width,
             height,
-            base: (n(&meta["base"][0]), n(&meta["base"][1])),
+            base: (n(&meta["base"][0]), n(&meta["base"][1]), n(&meta["base"][2]), n(&meta["base"][3])),
             overlay: (n(&meta["overlay"][0]), n(&meta["overlay"][1]), n(&meta["overlay"][2]), n(&meta["overlay"][3])),
             layers,
             chips,
@@ -144,7 +145,7 @@ impl TileMap {
     pub fn geom(&self, layer: usize) -> Geom {
         match self.layers.get(layer) {
             Some(l) if !l.base => Geom { cell: 8, ox: self.overlay.0, oy: self.overlay.1, cols: self.overlay.2, rows: self.overlay.3 },
-            _ => Geom { cell: 16, ox: 0, oy: 0, cols: self.base.0, rows: self.base.1 },
+            _ => Geom { cell: 16, ox: self.base.2, oy: self.base.3, cols: self.base.0, rows: self.base.1 },
         }
     }
 

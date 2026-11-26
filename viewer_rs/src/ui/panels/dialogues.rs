@@ -1063,6 +1063,24 @@ impl DialoguesPanel {
         Ok(true)
     }
 
+    /// Open bank `key` in the Game text tab with the entry at string `offset` selected.
+    pub fn focus_entry(&mut self, key: &str, offset: u64) -> Result<bool, String> {
+        if !self.open_bank_key(key)? {
+            return Ok(false);
+        }
+        if let Some(i) = self.entries().and_then(|e| e.iter().position(|x| x.offset == offset)) {
+            self.selected_entry = Some(i);
+            self.load_edit();
+        }
+        self.tab = Tab::Text;
+        Ok(true)
+    }
+
+    /// Number of entries in the currently open bank.
+    pub fn entry_count(&self) -> usize {
+        self.entries().map_or(0, |e| e.len())
+    }
+
     /// Text of entry `id` of the open bank (the draft, so unsaved edits show).
     pub fn line_text(&self, id: usize) -> Option<String> {
         self.entries()?.get(id).map(|e| e.text.clone())
@@ -1592,19 +1610,72 @@ impl DialoguesPanel {
             )));
 
             // ---- preview -------------------------------------------------
-            columns[1].label(theme::accent("Preview with the game's glyph widths"));
-            match &font {
+            use crate::ui::panels::service_talk as st;
+            let talk = st::talk_window_bank(&meta.key, &meta.category);
+            if talk {
+                // the line in the game's own talk window: layout, speaker plate, message boxes, Yes / No window
+                let entry = selected.and_then(|i| self.entries().and_then(|e| e.get(i)).cloned()).unwrap_or_default();
+                let ui = &mut columns[1];
+                let state_id = egui::Id::new(("dlg_talk_preview", meta.key.clone(), selected));
+                let (mut page, mut pick2d): (usize, bool) = ui.data(|d| d.get_temp(state_id).unwrap_or((0, false)));
+                let mode2d = match st::bank_mode(&meta.key) {
+                    Some(m) => m,
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::faint_label("Window:"));
+                            if ui.selectable_label(!pick2d, "3D mode").clicked() {
+                                pick2d = false;
+                            }
+                            if ui.selectable_label(pick2d, "2D mode").clicked() {
+                                pick2d = true;
+                            }
+                        });
+                        pick2d
+                    }
+                };
+                ui.label(theme::accent("In-game talk window"));
+                let root = app.dirs.root.clone();
+                let yesno = st::is_question(&root, &meta.key, entry.offset, entry.id);
+                let shown = crate::ui::talk_preview::show(app, ui, mode2d, &entry.speaker, &edit, page, column_width - 8.0, yesno);
+                if shown.pages > 1 {
+                    page = page.min(shown.pages - 1);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(page > 0, egui::Button::new("\u{25c0}").small()).clicked() {
+                            page -= 1;
+                        }
+                        ui.label(theme::faint_label(format!("box {} of {}", page + 1, shown.pages)));
+                        if ui.add_enabled(page + 1 < shown.pages, egui::Button::new("\u{25b6}").small()).clicked() {
+                            page += 1;
+                        }
+                    });
+                }
+                if yesno {
+                    ui.label(egui::RichText::new("The game asks Yes / No after this line.").color(theme::INFO).size(11.5));
+                }
+                for note in &shown.notes {
+                    ui.label(egui::RichText::new(note).color(theme::WARN).size(11.0));
+                }
+                ui.data_mut(|d| d.insert_temp(state_id, (page, pick2d)));
+            }
+            let glyph_box = |this: &Self, ui: &mut egui::Ui| match &font {
                 Some(font) => {
-                    self.draw_preview(&mut columns[1], &edit, font, width, column_width);
+                    this.draw_preview(ui, &edit, font, width, column_width);
                     for warning in warnings(&edit, font, width, meta.box_lines) {
-                        columns[1].label(egui::RichText::new(warning).color(theme::WARN).size(12.0));
+                        ui.label(egui::RichText::new(warning).color(theme::WARN).size(12.0));
                     }
                 }
                 None => {
-                    columns[1].label(theme::dim_label(
-                        "BFFNT font not loaded; cannot measure this bank",
-                    ));
+                    ui.label(theme::dim_label("BFFNT font not loaded; cannot measure this bank"));
                 }
+            };
+            if talk {
+                egui::CollapsingHeader::new("Glyph widths and line checks")
+                    .id_salt("dlg_glyph_box")
+                    .default_open(false)
+                    .show(&mut columns[1], |ui| glyph_box(self, ui));
+            } else {
+                columns[1].label(theme::accent("Preview with the game's glyph widths"));
+                glyph_box(self, &mut columns[1]);
             }
         });
 

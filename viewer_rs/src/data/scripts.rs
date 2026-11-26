@@ -26,11 +26,6 @@ pub struct Script {
 }
 
 impl Script {
-    /// Tree group: cutscene packs sit under their chapter (`a_010_cs_050x` -> `a_010`).
-    pub fn group(&self) -> &str {
-        group_of(&self.area)
-    }
-
     /// The readable pseudo-source, when `tools/squirrel_decompile.py --all` ran.
     pub fn source_path(&self) -> Option<PathBuf> {
         decompiled_path(&self.path)
@@ -38,6 +33,7 @@ impl Script {
 }
 
 /// Tree grouping: `a_010_cs_050x` belongs to `a_010`; a plain area is its own group.
+#[cfg(test)]
 pub fn group_of(area: &str) -> &str {
     area.split_once("_cs_").map(|(g, _)| g).unwrap_or(area)
 }
@@ -73,17 +69,6 @@ pub struct AreaMeta {
     pub title: String,
     pub description: String,
     pub source: String,
-}
-
-impl AreaMeta {
-    /// Human-readable name (`Cobblestone_Prologue_Departure`) or the raw area name.
-    pub fn display(&self) -> &str {
-        if self.title.is_empty() {
-            ""
-        } else {
-            &self.title
-        }
-    }
 }
 
 #[derive(Clone, Default, Debug, Deserialize)]
@@ -125,6 +110,10 @@ pub struct ScriptIndex {
     /// True once the directory walk has finished (the metadata may still be absent).
     pub ready: bool,
     pub meta: Option<Arc<ScriptMeta>>,
+    /// function name -> every (area, line) that defines it, from script_index.json
+    pub defs: Arc<HashMap<String, Vec<(String, usize)>>>,
+    /// argument types inferred from every call site (built in the background)
+    pub call_types: crate::data::script_types::CallTypeIndex,
     cache: HashMap<PathBuf, String>,
 }
 
@@ -158,11 +147,21 @@ impl ScriptIndex {
         items.sort_by(|a, b| a.area.cmp(&b.area));
         self.items = items;
         self.meta = ScriptMeta::load(&dirs.scripts.join("script_index.json")).map(Arc::new);
+        let mut defs: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+        if let Some(meta) = &self.meta {
+            for (area, info) in &meta.scripts {
+                for f in &info.functions {
+                    defs.entry(f.name.clone()).or_default().push((area.clone(), f.line));
+                }
+            }
+            for list in defs.values_mut() {
+                list.sort();
+            }
+        }
+        self.defs = Arc::new(defs);
+        let sources: Vec<PathBuf> = self.items.iter().filter_map(|s| s.source_path()).collect();
+        self.call_types = crate::data::script_types::CallTypeIndex::start(sources);
         self.ready = true;
-    }
-
-    pub fn meta(&self) -> Option<&ScriptMeta> {
-        self.meta.as_deref()
     }
 
     pub fn area_meta(&self, area: &str) -> Option<&AreaMeta> {
@@ -204,24 +203,6 @@ impl ScriptIndex {
             .collect()
     }
 
-    /// Group the filtered list for the tree: `(chapter, [indices])`.
-    pub fn groups(&self, list: &[usize]) -> Vec<(String, Vec<usize>)> {
-        let mut order: Vec<String> = Vec::new();
-        let mut map: HashMap<String, Vec<usize>> = HashMap::new();
-        for &index in list {
-            let Some(script) = self.items.get(index) else { continue };
-            let group = script.group().to_string();
-            if !map.contains_key(&group) {
-                order.push(group.clone());
-            }
-            map.entry(group).or_default().push(index);
-        }
-        order
-            .into_iter()
-            .filter_map(|group| map.remove(&group).map(|items| (group, items)))
-            .collect()
-    }
-
     pub fn text(&mut self, path: &PathBuf) -> String {
         if let Some(text) = self.cache.get(path) {
             return text.clone();
@@ -234,12 +215,8 @@ impl ScriptIndex {
         text
     }
 
-    /// Re-read a file after an edit was discarded (Revert).
-    pub fn forget(&mut self, path: &Path) {
-        self.cache.remove(path);
-    }
-
     /// `(name, args, comment)` for every `function name(...)` line of a decompiled file.
+    #[cfg(test)]
     pub fn outline_decompiled(&self, text: &str) -> Vec<(String, String, String)> {
         let mut out = Vec::new();
         for line in text.lines() {
@@ -255,30 +232,6 @@ impl ScriptIndex {
             }
             let args = tail.split_once(')').map(|(a, _)| a.to_string()).unwrap_or_default();
             out.push((name.to_string(), args, String::new()));
-        }
-        out
-    }
-
-    /// `(name, args, comment)` for every `function '...'` line.
-    pub fn outline(&self, text: &str) -> Vec<(String, String, String)> {
-        let mut out = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim_start();
-            let Some(rest) = trimmed.strip_prefix("function '") else {
-                continue;
-            };
-            let Some((name, tail)) = rest.split_once('\'') else {
-                continue;
-            };
-            let args = tail
-                .strip_prefix('(')
-                .and_then(|t| t.split_once(')').map(|(a, _)| a.to_string()))
-                .unwrap_or_default();
-            let comment = line
-                .split_once("/*")
-                .and_then(|(_, rest)| rest.split_once("*/").map(|(c, _)| c.trim().to_string()))
-                .unwrap_or_default();
-            out.push((name.to_string(), args, comment));
         }
         out
     }
@@ -344,20 +297,6 @@ pub fn decompiled_path(path: &Path) -> Option<PathBuf> {
     let stem = path.file_stem()?.to_str()?;
     let sibling = path.with_file_name(format!("{stem}.decompiled.nut"));
     sibling.is_file().then_some(sibling)
-}
-
-/// Original compiled script for an area (`game_data/packs/script/<area>/script.cnut`).
-pub fn original_cnut(root: &Path, area: &str) -> PathBuf {
-    root.join("game_data")
-        .join("packs")
-        .join("script")
-        .join(area)
-        .join("script.cnut")
-}
-
-/// RomFS pack that holds an area (`script/<area>.pack`).
-pub fn pack_path(area: &str) -> String {
-    format!("script/{area}.pack")
 }
 
 #[cfg(test)]

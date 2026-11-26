@@ -35,7 +35,7 @@ def _is_string_block(payload: bytes) -> bool:
     body = payload.rstrip(b"@")
     if len(body) % 2:
         body += b"@"
-    if len(body) < 2 or body[-2:] != b"\0\0" or len(payload) - len(body) > 4:
+    if len(body) < 2 or body[-2:] != b"\0\0" or len(payload) - len(body) > 7:
         return False
     content = body[:-2]
     if not content or len(content) % 2:

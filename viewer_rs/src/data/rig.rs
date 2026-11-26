@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::render::mesh::STRIDE;
 
@@ -12,6 +13,7 @@ pub type M43 = [f32; 12];
 const IDENTITY: M43 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
 
 pub struct Bone {
+    #[allow(dead_code)]
     pub name: String,
     pub parent: i16,
     pub bind_local: M43,
@@ -28,11 +30,25 @@ pub struct Track {
     pub frames: Vec<M43>,
 }
 
+pub struct VisTrack {
+    pub node: String,
+    pub frames: Vec<bool>,
+}
+
+#[derive(Clone)]
+pub struct PoseFrame {
+    pub serial: u64,
+    pub vertices: Arc<Vec<f32>>,
+    pub vis: Arc<HashMap<String, bool>>,
+}
+
 pub struct Animation {
     pub name: String,
     pub frames: f32,
+    #[allow(dead_code)]
     pub looping: bool,
     pub tracks: Vec<Track>,
+    pub vis_tracks: Vec<VisTrack>,
 }
 
 pub struct Rig {
@@ -148,7 +164,14 @@ impl Rig {
                 }
                 tracks.push(Track { bone, frames: list });
             }
-            animations.push(Animation { name, frames, looping, tracks });
+            let mut vis_tracks = Vec::new();
+            for _ in 0..r.u32()? {
+                let node = r.string()?;
+                let n = r.u32()? as usize;
+                let frames = r.take(n)?.iter().map(|&b| b != 0).collect();
+                vis_tracks.push(VisTrack { node, frames });
+            }
+            animations.push(Animation { name, frames, looping, tracks, vis_tracks });
         }
         Ok(Rig { bones, animations, verts, pos, cells })
     }
@@ -225,6 +248,22 @@ impl Rig {
                 mul(&self.bones[i].inv_bind, &w)
             })
             .collect()
+    }
+
+    /// Node visibility overrides at `frame` of animation `anim` (`None` = empty map).
+    pub fn vis_overrides(&self, anim: Option<usize>, frame: f32) -> HashMap<String, bool> {
+        let mut out = HashMap::new();
+        let Some(a) = anim.and_then(|i| self.animations.get(i)) else {
+            return out;
+        };
+        let f = frame.max(0.0).floor() as usize;
+        for vt in &a.vis_tracks {
+            if !vt.frames.is_empty() {
+                let idx = f.min(vt.frames.len() - 1);
+                out.insert(vt.node.clone(), vt.frames[idx]);
+            }
+        }
+        out
     }
 }
 

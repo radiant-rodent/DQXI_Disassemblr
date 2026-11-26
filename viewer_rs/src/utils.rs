@@ -51,6 +51,7 @@ pub struct Dirs {
     pub asm: PathBuf,
     pub original: PathBuf,
     pub build: PathBuf,
+    #[allow(dead_code)]
     pub raw: PathBuf,
     pub dialogue_db: PathBuf,
     pub level2d: PathBuf,
@@ -176,7 +177,6 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 
 pub struct Pool {
     tx: Sender<Job>,
-    workers: usize,
 }
 
 impl Pool {
@@ -199,28 +199,19 @@ impl Pool {
                 })
                 .expect("spawn worker");
         }
-        Self { tx, workers }
+        Self { tx }
     }
 
     pub fn submit(&self, job: impl FnOnce() + Send + 'static) {
         let _ = self.tx.send(Box::new(job));
-    }
-
-    pub fn workers(&self) -> usize {
-        self.workers
     }
 }
 
 // ---------------------------------------------------------------------------
 // image caches (thumbnails + full size previews)
 // ---------------------------------------------------------------------------
-/// Texture filtering for asset previews: nearest-neighbour when enlarged so pixel art (2D sprites, tile sheets, UI)
-/// stays sharp, linear when shrunk so large textures in small thumbnails do not shimmer.
-pub const PREVIEW_FILTER: egui::TextureOptions = egui::TextureOptions {
-    magnification: egui::TextureFilter::Nearest,
-    minification: egui::TextureFilter::Linear,
-    ..egui::TextureOptions::LINEAR
-};
+/// Texture filtering for asset previews: nearest-neighbour scaling across all textures.
+pub const PREVIEW_FILTER: egui::TextureOptions = egui::TextureOptions::NEAREST;
 
 pub fn decode_image(path: &Path, max_px: Option<usize>) -> Result<egui::ColorImage, String> {
     let img = image::open(path).map_err(|e| format!("{path:?}: {e}"))?;
@@ -313,19 +304,6 @@ impl ImageCache {
             ctx.request_repaint();
         });
         None
-    }
-
-    /// Insert a texture built by the caller (e.g. a generated waveform).
-    pub fn insert(&mut self, ctx: &egui::Context, key: &str, image: egui::ColorImage) -> egui::TextureHandle {
-        let handle = ctx.load_texture(key, image, egui::TextureOptions::LINEAR);
-        self.textures.insert(key.to_string(), handle.clone());
-        self.order.push_back(key.to_string());
-        self.evict();
-        handle
-    }
-
-    pub fn has(&self, path: &Path) -> bool {
-        self.textures.contains_key(path.to_string_lossy().as_ref())
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {

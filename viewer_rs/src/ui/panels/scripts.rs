@@ -9,7 +9,6 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::Arc;
 
 use eframe::egui;
 use serde::Deserialize;
@@ -17,7 +16,9 @@ use serde::Deserialize;
 use crate::app::ViewerApp;
 use crate::data::scripts::{local_callers, AreaMeta, FuncMeta};
 use crate::theme;
-use crate::ui::{highlight_line, Lang};
+use crate::ui::code_symbols::NutSymbols;
+use crate::ui::code_view::{self, CodeView, Marker, Nav, Target};
+use crate::ui::Lang;
 use crate::utils::{human_count, human_size};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -28,13 +29,6 @@ enum Mode {
 }
 
 impl Mode {
-    fn label(self) -> &'static str {
-        match self {
-            Mode::Source => "Squirrel source",
-            Mode::Assembly => "Assembly listing",
-        }
-    }
-
     fn tier(self) -> &'static str {
         match self {
             Mode::Source => "source",
@@ -108,6 +102,7 @@ struct ToolResult {
     #[serde(default)]
     size: usize,
     #[serde(default)]
+    #[allow(dead_code)]
     sha256: String,
 }
 
@@ -145,6 +140,14 @@ pub struct ScriptsPanel {
     pending_select: Option<String>,
     pub request: Option<String>,
     group_meta_missing: bool,
+    /// (area, mode, line) visited before, for Back / Forward
+    back: Vec<(String, Mode, usize)>,
+    forward: Vec<(String, Mode, usize)>,
+    caret: Option<(usize, usize)>,
+    /// open the find bar with this text on the next frame
+    pending_find: Option<String>,
+    /// Alt+F7 in the editor: show this function in the Callers tab
+    pending_callers: Option<String>,
 }
 
 impl ScriptsPanel {
@@ -157,6 +160,18 @@ impl ScriptsPanel {
 
     pub fn request(&mut self, query: &str) {
         self.request = Some(query.to_string());
+        self.dirty = true;
+    }
+
+    pub fn open_at(&mut self, area: &str, line: usize, symbol: &str) {
+        self.query = area.to_string();
+        self.pending_select = Some(area.to_string());
+        self.pending_open = (line > 0).then(|| (area.to_string(), line));
+        if !symbol.is_empty() {
+            self.find = symbol.to_string();
+            self.pending_find = Some(symbol.to_string());
+        }
+        self.loaded_index = None;
         self.dirty = true;
     }
 
@@ -371,49 +386,7 @@ fn poll_job(app: &mut ViewerApp, ui: &egui::Ui) {
 // syntax highlighting
 // ---------------------------------------------------------------------------
 
-/// Lay out the whole editor text with the shared Squirrel colourer.
-///
-/// Adjacent same-colour sections are merged: `highlight_line` emits one
-/// section per punctuation/space character, which would be thousands of
-/// sections for a 3,000-line script.
-fn highlighted(ui: &egui::Ui, text: &str, wrap_width: f32) -> Arc<egui::Galley> {
-    let mono = egui::FontId::monospace(12.5);
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = wrap_width.max(1.0);
-    for (line_no, line) in text.split('\n').enumerate() {
-        if line_no > 0 {
-            job.append(
-                "\n",
-                0.0,
-                egui::TextFormat {
-                    font_id: mono.clone(),
-                    color: theme::MONO,
-                    ..Default::default()
-                },
-            );
-        }
-        let coloured = highlight_line(line, Lang::Nut);
-        for section in &coloured.sections {
-            let piece = &coloured.text[section.byte_range.start.0..section.byte_range.end.0];
-            if piece.is_empty() {
-                continue;
-            }
-            if let Some(last) = job.sections.last_mut() {
-                if last.format.color == section.format.color
-                    && last.format.font_id == section.format.font_id
-                    && last.leading_space == 0.0
-                {
-                    job.text.push_str(piece);
-                    last.byte_range.end.0 += piece.len();
-                    continue;
-                }
-            }
-            job.append(piece, 0.0, section.format.clone());
-        }
-    }
-    ui.ctx().fonts_mut(|f| f.layout_job(job))
-}
-
+#[cfg(test)]
 fn line_offset(text: &str, line: usize) -> usize {
     let mut offset = 0;
     for (index, part) in text.split_inclusive('\n').enumerate() {
@@ -515,6 +488,12 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                     panel.selected = Some(index);
                 }
             }
+        }
+    }
+    // natives link to their C bindings: the code index gives signatures and Ctrl+click targets
+    if let Some(data) = app.data.as_mut() {
+        if !data.code.ready {
+            data.code.ensure(&app.dirs);
         }
     }
     if app.panels.scripts.selected != app.panels.scripts.loaded_index {
@@ -781,24 +760,16 @@ fn toolbar(app: &mut ViewerApp, ui: &mut egui::Ui) {
                 panel.status = "reverted to the file on disk".into();
                 panel.status_bad = false;
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut app.panels.scripts.find)
-                    .hint_text("Find\u{2026}")
-                    .desired_width(140.0),
-            );
-            if ui.button("Find").clicked() {
-                let needle = app.panels.scripts.find.to_lowercase();
-                if !needle.is_empty() {
-                    let panel = &mut app.panels.scripts;
-                    let line = panel
-                        .buffer()
-                        .text
-                        .lines()
-                        .position(|l| l.to_lowercase().contains(&needle))
-                        .map(|i| i + 1);
-                    panel.jump_to = line;
-                    panel.scroll_to = line;
-                }
+            if ui.button("Find\u{2026}").on_hover_text("Find in this script (Ctrl+F, F3 next)").clicked() {
+                let text = app.panels.scripts.find.clone();
+                app.panels.scripts.pending_find = Some(text);
+            }
+            let (fwd, back) = (!app.panels.scripts.forward.is_empty(), !app.panels.scripts.back.is_empty());
+            if ui.add_enabled(fwd, egui::Button::new("\u{2192}")).on_hover_text("Forward (Alt+Right)").clicked() {
+                step(app, Nav::Forward);
+            }
+            if ui.add_enabled(back, egui::Button::new("\u{2190}")).on_hover_text("Back (Alt+Left, mouse back button)").clicked() {
+                step(app, Nav::Back);
             }
             if busy {
                 ui.spinner();
@@ -844,27 +815,20 @@ fn functions_tab(app: &mut ViewerApp, ui: &mut egui::Ui, meta: Option<&AreaMeta>
     let selected = app.panels.scripts.func_index;
     ui.label(theme::faint_label("Events and functions in this pack"));
     let mut clicked = None;
-    let view_id = egui::Id::new(("script_functions_view", area, assembly));
-    let (view_offset, view_height): (f32, f32) = ui.ctx().data(|d| d.get_temp(view_id)).unwrap_or((0.0, 0.0));
     let rows: Vec<usize> = (0..functions.len()).collect();
-    let mut scroll_offset = None;
-    if let Some((row, _)) = crate::ui::list_nav(ui.ctx(), &rows, selected.as_ref()) {
+    let mut scroll_row = None;
+    if let Some((row, nav_row)) = crate::ui::list_nav(ui.ctx(), &rows, selected.as_ref()) {
         clicked = Some(row);
-        let top = row as f32 * 18.0;
-        if top < view_offset {
-            scroll_offset = Some(top);
-        } else if top + 18.0 > view_offset + view_height {
-            scroll_offset = Some(top + 18.0 - view_height);
-        }
+        scroll_row = Some(nav_row);
     }
-    let mut list = egui::ScrollArea::vertical()
-        .id_salt(("script_functions", area, assembly))
-        .auto_shrink([false, false]);
-    if let Some(offset) = scroll_offset {
-        list = list.vertical_scroll_offset(offset.max(0.0));
-    }
-    let list_output = list
-        .show_rows(ui, 18.0, functions.len(), |ui, range| {
+    crate::ui::show_rows_scrolled(
+        ui,
+        ("script_functions", area, assembly),
+        18.0,
+        2.0,
+        functions.len(),
+        scroll_row,
+        |ui, range| {
             for row in range {
                 let f = &functions[row];
                 let text = egui::RichText::new(crate::utils::elide(
@@ -877,8 +841,8 @@ fn functions_tab(app: &mut ViewerApp, ui: &mut egui::Ui, meta: Option<&AreaMeta>
                     clicked = Some(row);
                 }
             }
-        });
-    ui.ctx().data_mut(|d| d.insert_temp(view_id, (list_output.state.offset().y, list_output.inner_rect.height())));
+        },
+    );
     if let Some(row) = clicked {
         let f = &functions[row];
         app.panels.scripts.func_index = Some(row);
@@ -949,6 +913,11 @@ fn callers_tab(app: &mut ViewerApp, ui: &mut egui::Ui, area: &str) {
             _ => functions_from_text(&text, false),
         }
     };
+    if let Some(name) = app.panels.scripts.pending_callers.take() {
+        if let Some(i) = funcs.iter().position(|f| f.name == name) {
+            app.panels.scripts.func_index = Some(i);
+        }
+    }
     let index = app.panels.scripts.func_index;
     let Some(index) = index.filter(|i| *i < funcs.len()) else {
         ui.label(theme::faint_label("Select a function to see its callers."));
@@ -1083,51 +1052,142 @@ fn footer(app: &mut ViewerApp, ui: &mut egui::Ui) {
     }
 }
 
-fn editor(app: &mut ViewerApp, ui: &mut egui::Ui, area: &str) {
+fn editor_id(area: &str, mode: Mode) -> egui::Id {
+    egui::Id::unique(("script_editor", area.to_string(), mode.tier()))
+}
+
+fn here(app: &ViewerApp) -> Option<(String, Mode, usize)> {
+    let panel = &app.panels.scripts;
+    let area = panel.area(app)?;
+    Some((area, panel.mode, panel.caret.map(|c| c.0).unwrap_or(1)))
+}
+
+/// Remember the current place before a jump.
+fn remember(app: &mut ViewerApp) {
+    if let Some(h) = here(app) {
+        let panel = &mut app.panels.scripts;
+        if panel.back.last() != Some(&h) {
+            panel.back.push(h);
+            if panel.back.len() > 100 {
+                panel.back.remove(0);
+            }
+        }
+        panel.forward.clear();
+    }
+}
+
+fn go(app: &mut ViewerApp, area: &str, mode: Mode, line: usize) {
+    let same = app.panels.scripts.area(app).as_deref() == Some(area);
     let panel = &mut app.panels.scripts;
-    if let Some(missing) = panel.buffer().unavailable.clone() {
+    panel.mode = mode;
+    if same {
+        panel.jump_to = Some(line);
+    } else {
+        panel.open_at(area, line, "");
+    }
+}
+
+fn step(app: &mut ViewerApp, nav: Nav) {
+    let h = here(app);
+    let panel = &mut app.panels.scripts;
+    let target = match nav {
+        Nav::Back => panel.back.pop(),
+        Nav::Forward => panel.forward.pop(),
+    };
+    let Some((area, mode, line)) = target else { return };
+    if let Some(h) = h {
+        match nav {
+            Nav::Back => panel.forward.push(h),
+            Nav::Forward => panel.back.push(h),
+        }
+    }
+    go(app, &area, mode, line);
+}
+
+fn editor(app: &mut ViewerApp, ui: &mut egui::Ui, area: &str) {
+    if let Some(missing) = app.panels.scripts.buffer().unavailable.clone() {
         ui.add_space(20.0);
         ui.label(egui::RichText::new(missing).color(theme::WARN));
         return;
     }
-    let mode = panel.mode;
-    let id = egui::Id::new(("script_editor", area.to_string(), mode.tier()));
-    let jump = panel.jump_to.take();
-    let scroll_to = panel.scroll_to.take();
-    let line_count = panel.buffer().text.lines().count().max(1);
-    let mut scroll = egui::ScrollArea::vertical()
-        .id_salt(("script_editor_scroll", area.to_string(), mode.tier()))
-        .auto_shrink([false, false]);
-    if let Some(line) = scroll_to {
-        scroll = scroll.vertical_scroll_offset((line.saturating_sub(3)) as f32 * 15.0);
-    }
-    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-        highlighted(ui, buf.as_str(), wrap_width)
-    };
-    let output = {
-        let text = &mut panel.buffer_mut().text;
-        scroll.show(ui, |ui| {
-            egui::TextEdit::multiline(text)
-                .id(id)
-                .code_editor()
-                .desired_rows(line_count)
-                .desired_width(f32::INFINITY)
-                .lock_focus(true)
-                .layouter(&mut layouter)
-                .show(ui)
-        })
-    };
+    let mode = app.panels.scripts.mode;
+    let id = editor_id(area, mode);
+    let listing = mode == Mode::Assembly;
+    let lang = if listing { Lang::NutAsm } else { Lang::Nut };
+    let jump = app.panels.scripts.jump_to.take().or(app.panels.scripts.scroll_to.take());
+    app.panels.scripts.scroll_to = None;
     if let Some(line) = jump {
-        let text = &panel.buffer().text;
-        let byte = line_offset(text, line);
-        let chars = text[..byte.min(text.len())].chars().count();
-        let mut state = output.inner.state.clone();
-        state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::one(
-            egui::text::CCursor::new(chars),
-        )));
-        state.store(ui.ctx(), id);
-        output.inner.response.response.request_focus();
-        ui.ctx().request_repaint();
+        code_view::reveal_line(ui.ctx(), id, &app.panels.scripts.buffer().text, line);
+    }
+    if let Some(query) = app.panels.scripts.pending_find.take() {
+        code_view::find(ui.ctx(), id, &query);
+    }
+    let markers: Vec<Marker> = app
+        .panels
+        .scripts
+        .errors
+        .iter()
+        .filter_map(|e| error_line(e).map(|line| Marker { line, color: theme::ERR, text: e.clone() }))
+        .collect();
+
+    // status strip
+    let caret = app.panels.scripts.caret;
+    egui::Panel::bottom(egui::Id::unique(("script_caret_bar", area.to_string())))
+        .resizable(false)
+        .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::symmetric(6, 2)))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some((l, c)) = caret {
+                    ui.label(theme::faint_label(format!("Ln {l}, Col {c}")));
+                }
+                ui.label(theme::faint_label(if listing { "Squirrel bytecode listing" } else { "Squirrel 2.2" }));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(theme::faint_label(
+                        "Ctrl+Click / F12 definition \u{b7} Ctrl+F find \u{b7} Ctrl+G line \u{b7} Ctrl+/ comment \u{b7} Ctrl+D duplicate \u{b7} Alt+\u{2190} back",
+                    ));
+                });
+            });
+        });
+
+    let mut text = std::mem::take(&mut app.panels.scripts.buffer_mut().text);
+    let local = functions_from_text(&text, listing);
+    let out = {
+        let data = app.data.as_deref();
+        let empty = crate::data::scripts::ScriptIndex::default();
+        let scripts = data.map(|d| &d.scripts).unwrap_or(&empty);
+        let code = data.map(|d| &d.code).filter(|c| c.ready);
+        let symbols = NutSymbols { scripts, code, area, local: &local, listing };
+        CodeView::new(id, lang, &symbols).markers(&markers).show_editable(ui, &mut text)
+    };
+    app.panels.scripts.buffer_mut().text = text;
+    if out.caret.is_some() {
+        app.panels.scripts.caret = out.caret;
+    }
+    if let Some(nav) = out.nav {
+        step(app, nav);
+    }
+    match out.goto {
+        Some(Target::Line(line)) => {
+            remember(app);
+            app.panels.scripts.jump_to = Some(line);
+        }
+        Some(Target::Script { area: other, line }) => {
+            remember(app);
+            // definitions from the index point into the readable source
+            go(app, &other, Mode::Source, line);
+        }
+        Some(Target::Function(addr)) => {
+            app.open_code(&format!("0x{addr:08X}"));
+        }
+        Some(Target::FunctionLine(addr, _)) => {
+            app.open_code(&format!("0x{addr:08X}"));
+        }
+        Some(Target::File { .. }) | Some(Target::Range(..)) | None => {}
+    }
+    if let Some(word) = out.find_usages {
+        // Find Usages for Squirrel is the Callers tab (this script + the cross-pack sample)
+        app.panels.scripts.side_tab = SideTab::Callers;
+        app.panels.scripts.pending_callers = Some(word);
     }
 }
 

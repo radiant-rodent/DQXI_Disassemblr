@@ -112,9 +112,42 @@ impl MaskChannel {
     }
 }
 
+/// How the game blends a spherical environment map (`dqxi_env_mode` in the MTL).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EnvMode {
+    #[default]
+    None,
+    MetalAlpha,
+    MetalInvAlpha,
+    GlossAlpha,
+    GlossInvAlpha,
+    EnvMul,
+    EnvMulAlpha,
+}
+
+impl EnvMode {
+    fn parse(word: &str) -> Self {
+        match word {
+            "metal_alpha" => EnvMode::MetalAlpha,
+            "metal_inv_alpha" => EnvMode::MetalInvAlpha,
+            "gloss_alpha" => EnvMode::GlossAlpha,
+            "gloss_inv_alpha" => EnvMode::GlossInvAlpha,
+            "env_mul" => EnvMode::EnvMul,
+            "env_mul_alpha" => EnvMode::EnvMulAlpha,
+            _ => EnvMode::None,
+        }
+    }
+
+    pub fn code(self) -> f32 {
+        self as u8 as f32
+    }
+}
+
 #[derive(Clone)]
 pub struct MeshGroup {
     pub material: String,
+    /// BCH mesh node name (`dqxi_node`), used for animated visibility overrides.
+    pub node: String,
     pub color: [f32; 3],
     pub texture_path: Option<std::path::PathBuf>,
     pub blend: Blend,
@@ -125,17 +158,49 @@ pub struct MeshGroup {
     /// baked vertex lighting: draw unshaded with texture * vertex colour * this scale
     /// (0 = the group has no vertex colours)
     pub color_scale: f32,
+    /// the game's per-pixel scene light for this draw (None: none, or the file has no light set)
+    pub frag_light: Option<FragLight>,
+    /// the game's draw priority (`dqxi_priority`): see-through draws are drawn in this order
+    pub priority: i32,
     /// second texture whose channel multiplies the alpha, read through the mask UVs
     pub mask_path: Option<std::path::PathBuf>,
     pub mask_channel: MaskChannel,
+    /// spherical environment reflection texture (`dqxi_env_map`)
+    pub env_path: Option<std::path::PathBuf>,
+    pub env_mode: EnvMode,
     /// colour texture wrap along U and V
     pub wrap: [Wrap; 2],
     pub index_start: usize,
     pub index_count: usize,
 }
 
+/// The game's per-pixel light a draw multiplies in (`dqxi_frag_light`): the BCH's own scene light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FragLight {
+    pub ambient: [f32; 3],
+    pub diffuse: [f32; 3],
+    /// point light at `vec` (model space) instead of a directional light shining along `vec`
+    pub point: bool,
+    pub vec: [f32; 3],
+    /// colour-combiner stage-0 scale applied to light * vertex colour before the clamp
+    pub stage0_scale: f32,
+}
+
+impl FragLight {
+    fn parse<'a>(mut it: impl Iterator<Item = &'a str>) -> Option<Self> {
+        let mut f = || it.next().and_then(|t| t.parse::<f32>().ok());
+        let ambient = [f()?, f()?, f()?];
+        let diffuse = [f()?, f()?, f()?];
+        let point = f()? > 0.5;
+        let vec = [f()?, f()?, f()?];
+        let stage0_scale = f().unwrap_or(1.0);
+        Some(Self { ambient, diffuse, point, vec, stage0_scale })
+    }
+}
+
 #[derive(Clone)]
 struct MtlEntry {
+    node: String,
     texture: Option<std::path::PathBuf>,
     color: [f32; 3],
     blend: Blend,
@@ -143,13 +208,18 @@ struct MtlEntry {
     hidden: bool,
     mask: Option<std::path::PathBuf>,
     mask_channel: MaskChannel,
+    env: Option<std::path::PathBuf>,
+    env_mode: EnvMode,
     color_scale: f32,
+    frag_light: Option<FragLight>,
+    priority: i32,
     wrap: [Wrap; 2],
 }
 
 impl Default for MtlEntry {
     fn default() -> Self {
         Self {
+            node: String::new(),
             texture: None,
             color: [0.80, 0.79, 0.76],
             blend: Blend::Opaque,
@@ -157,7 +227,11 @@ impl Default for MtlEntry {
             hidden: false,
             mask: None,
             mask_channel: MaskChannel::None,
+            env: None,
+            env_mode: EnvMode::None,
             color_scale: 1.0,
+            frag_light: None,
+            priority: 0,
             wrap: [Wrap::Repeat; 2],
         }
     }
@@ -284,14 +358,22 @@ pub fn load_obj(path: &Path) -> Result<Mesh, String> {
                 .unwrap_or(MtlEntry { color, ..MtlEntry::default() });
             groups.push(MeshGroup {
                 material: raw_group.material.clone(),
-                color: entry.color,
+                node: entry.node,
+                // Textured materials carry their true color in map_Kd; the exported Kd 0.8 placeholder
+                // would otherwise darken and grey-out every textured model (especially white Tockles).
+                // Untextured draws coloured by their vertices (sky glow) have no Kd colour of their own either.
+                color: if entry.texture.is_some() || lit { [1.0, 1.0, 1.0] } else { entry.color },
                 texture_path: entry.texture,
                 blend: entry.blend,
                 alpha_cutoff: entry.alpha_cutoff,
                 hidden: entry.hidden,
                 color_scale: if lit { entry.color_scale } else { 0.0 },
+                frag_light: if lit { entry.frag_light } else { None },
+                priority: entry.priority,
                 mask_path: entry.mask,
                 mask_channel: entry.mask_channel,
+                env_path: entry.env,
+                env_mode: entry.env_mode,
                 wrap: entry.wrap,
                 index_start: start,
                 index_count: indices.len() - start,
@@ -642,6 +724,15 @@ fn read_mtl_map(obj: &Path) -> HashMap<String, MtlEntry> {
                     entry.color = [v[0] * 0.98, v[1] * 0.97, v[2] * 0.94];
                 }
             }
+            Some("dqxi_node") => entry.node = it.next().unwrap_or("").to_string(),
+            Some("dqxi_env_mode") => entry.env_mode = EnvMode::parse(it.next().unwrap_or("")),
+            Some("dqxi_env_map") => {
+                let file = it.collect::<Vec<_>>().join(" ");
+                let full = obj.parent().unwrap_or_else(|| Path::new(".")).join(&file);
+                if !file.is_empty() && full.exists() {
+                    entry.env = Some(full);
+                }
+            }
             Some("dqxi_blend") => entry.blend = Blend::parse(it.next().unwrap_or("")),
             Some("dqxi_hidden") => entry.hidden = it.next() == Some("1"),
             Some("dqxi_wrap") => {
@@ -650,6 +741,8 @@ fn read_mtl_map(obj: &Path) -> HashMap<String, MtlEntry> {
             Some("dqxi_color_scale") => {
                 entry.color_scale = it.next().and_then(|t| t.parse().ok()).unwrap_or(1.0);
             }
+            Some("dqxi_frag_light") => entry.frag_light = FragLight::parse(it),
+            Some("dqxi_priority") => entry.priority = it.next().and_then(|t| t.parse().ok()).unwrap_or(0),
             Some("dqxi_mask_channel") => entry.mask_channel = MaskChannel::parse(it.next().unwrap_or("")),
             Some("dqxi_mask_map") => {
                 let file = it.collect::<Vec<_>>().join(" ");
@@ -680,17 +773,4 @@ fn read_mtl_map(obj: &Path) -> HashMap<String, MtlEntry> {
     }
     out.insert(name, entry);
     out
-}
-
-/// Load every `.obj` inside a model directory (the export ships exactly one).
-pub fn load_first_obj(dir: &Path) -> Result<Mesh, String> {
-    let mut objs: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| format!("{dir:?}: {e}"))?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().map(|x| x.eq_ignore_ascii_case("obj")).unwrap_or(false))
-        .collect();
-    objs.sort();
-    let obj = objs.first().ok_or_else(|| format!("no .obj in {dir:?}"))?;
-    load_obj(obj)
 }

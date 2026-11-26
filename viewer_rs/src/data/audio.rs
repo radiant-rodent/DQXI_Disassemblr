@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use super::{file_size, load_json, walk_dirs, walk_ext};
+use super::{file_size, walk_dirs, walk_ext};
 use crate::utils::{read_wav_info, Dirs, WavInfo};
 
 #[derive(Clone)]
@@ -46,8 +46,6 @@ impl Stream {
 #[derive(Clone)]
 pub struct Archive {
     pub name: String,
-    pub path: PathBuf,
-    pub manifest: serde_json::Value,
     pub sections: Vec<(String, u64)>,
     pub total_bytes: u64,
 }
@@ -106,7 +104,6 @@ impl AudioIndex {
         if arch_dir.exists() {
             for proj in walk_dirs(&arch_dir) {
                 let name = proj.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let manifest = load_json(&proj.join("manifest.json")).unwrap_or(serde_json::Value::Null);
                 let mut sections = Vec::new();
                 let mut total = 0;
                 if let Ok(entries) = std::fs::read_dir(&proj) {
@@ -126,8 +123,6 @@ impl AudioIndex {
                 sections.sort_by(|a, b| a.0.cmp(&b.0));
                 archives.push(Archive {
                     name,
-                    path: proj,
-                    manifest,
                     sections,
                     total_bytes: total,
                 });

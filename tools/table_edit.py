@@ -190,6 +190,12 @@ class Table:
             return raw - (1 << 32)
         return raw
 
+    def _is_utf16(self, row: int, offset: int) -> bool:
+        rel = struct.unpack_from("<I", self.raw, self.rows[row] + offset)[0]
+        target = self.rows[row] + offset + rel
+        head = bytes(self.raw[target:target + 2])
+        return rel != 0 and len(head) == 2 and head[1] == 0 and head[0] != 0
+
     def _string_at(self, row: int, offset: int) -> str:
         rel = struct.unpack_from("<I", self.raw, self.rows[row] + offset)[0]
         if rel == 0:
@@ -214,7 +220,9 @@ class Table:
         from tools.bxon import encode_utf16
 
         old = self._string_at(row, int(spec["offset"]))
-        ascii_id = bool(old) and old.isascii() and old.isprintable()
+        # ASCII ids (icon / model names) vs UTF-16 text: judge by the stored bytes. English UTF-16 text decodes to plain ASCII,
+        # so testing the decoded text wrote item names as 8-bit strings, which the game shows as nothing ("You found !").
+        ascii_id = bool(old) and old.isascii() and old.isprintable() and not self._is_utf16(row, int(spec["offset"]))
         payload = (text.encode("ascii") + b"\0") if ascii_id else (encode_utf16(text) + b"\0\0")
         payload += b"@" * (-len(payload) % 4)
         while len(self.raw) % 4:
@@ -332,7 +340,8 @@ def all_tables() -> list[str]:
 def pack_of(table: str) -> tuple[str, str]:
     """RomFS pack and member name for a table path ('syscmn/item.json')."""
     rel = Path(table.replace("\\", "/"))
-    pack = f"{rel.parts[0]}.pack"
+    # the pack is the folder the member sits in: syscmn/item -> syscmn.pack, param/region/r001/npc_list -> param/region/r001.pack
+    pack = rel.parent.as_posix() + ".pack"
     return pack, rel.with_suffix(".bxon").name
 
 

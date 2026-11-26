@@ -1,17 +1,20 @@
-//! Model browser with the GPU viewport.
+//! Model library browser, 3D GPU viewport with skeletal animation & expressions,
+//! materials inspector, Blender launcher, and BCH replace/import workflows.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
-use eframe::egui;
+use eframe::egui::{self, Color32, Vec2};
 
 use crate::app::{paint_mesh_viewport_posed, ViewerApp};
 use crate::render::camera::Camera;
 use crate::render::gpu::RenderOptions;
 use crate::render::mesh::Mesh;
 use crate::theme;
-use crate::utils::{human_count, human_size, read_text};
+use crate::ui::icons::{self, Icon};
+use crate::ui::panels::asset_chrome;
+use crate::utils::{human_count, human_size};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Tab {
@@ -26,6 +29,39 @@ enum SortKey {
     Size,
 }
 
+#[derive(PartialEq, Eq, Clone, Copy, Default)]
+enum RightTab {
+    #[default]
+    Inspector,
+    Replace,
+}
+
+const CATEGORY_ORDER: &[&str] = &[
+    "Characters",
+    "Monsters",
+    "Weapons",
+    "Props",
+    "Mounts",
+    "Animals",
+    "Cutscene models",
+    "Maps",
+    "Other",
+];
+
+fn category_style(cat: &str) -> (&'static str, Color32) {
+    match cat {
+        "Characters" => ("CHR", Color32::from_rgb(108, 178, 245)),
+        "Monsters" => ("MON", Color32::from_rgb(232, 106, 91)),
+        "Weapons" => ("WPN", Color32::from_rgb(232, 184, 75)),
+        "Props" => ("PRP", Color32::from_rgb(94, 201, 138)),
+        "Mounts" => ("MNT", Color32::from_rgb(238, 152, 92)),
+        "Animals" => ("ANI", Color32::from_rgb(95, 208, 214)),
+        "Cutscene models" => ("CS", Color32::from_rgb(196, 134, 240)),
+        "Maps" => ("MAP", Color32::from_rgb(142, 198, 118)),
+        _ => ("OTH", theme::TEXT_DIM),
+    }
+}
+
 /// What an edited file is meant to change in a BCH.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ModelEditMode {
@@ -35,16 +71,6 @@ pub enum ModelEditMode {
     Indices,
     /// Edited PNG for one embedded texture (same dimensions, same PICA format).
     Texture,
-}
-
-impl ModelEditMode {
-    fn label(self) -> &'static str {
-        match self {
-            ModelEditMode::Positions => "Vertex positions (OBJ)",
-            ModelEditMode::Indices => "Triangle indices (OBJ)",
-            ModelEditMode::Texture => "Embedded texture (PNG)",
-        }
-    }
 }
 
 pub struct ModelsPanel {
@@ -67,13 +93,15 @@ pub struct ModelsPanel {
     mesh_id: u64,
     loading: Option<usize>,
     stats: String,
-    detail: Vec<(String, String)>,
     rx: Receiver<(usize, Result<Mesh, String>)>,
-    catalog: Option<String>,
-    catalog_state: crate::ui::TextState,
     tab: Tab,
     request: Option<String>,
-    frame_pending: bool,
+    scroll_to_selected: bool,
+    catalog_nav_row: Option<usize>,
+    show_left_dock: bool,
+    show_right_dock: bool,
+    show_gl_stats: bool,
+    right_tab: RightTab,
     /// Face poses from game_assets/models/face_expressions.json (eyes, mouth, uses).
     poses: Option<Vec<Pose>>,
     pose: Option<usize>,
@@ -84,6 +112,9 @@ pub struct ModelsPanel {
     texture_name: String,
     /// OBJ re-exported from the patched BCH, loaded on the next frame.
     pending_preview: Option<PathBuf>,
+    /// Direct draw replacement via `tools/model_import.py`.
+    import_obj_path: String,
+    import_draw: i64,
     /// skeletal animation player (see model_anim.rs)
     pub(crate) anim: super::model_anim::AnimPlayer,
     /// a new mesh arrived; the animation player must be told on the next frame
@@ -192,13 +223,15 @@ impl Default for ModelsPanel {
             mesh_id: 0,
             loading: None,
             stats: String::new(),
-            detail: Vec::new(),
             rx: channel().1,
-            catalog: None,
-            catalog_state: crate::ui::TextState::default(),
             tab: Tab::Viewport,
             request: None,
-            frame_pending: false,
+            scroll_to_selected: false,
+            catalog_nav_row: None,
+            show_left_dock: true,
+            show_right_dock: true,
+            show_gl_stats: false,
+            right_tab: RightTab::Inspector,
             poses: None,
             pose: None,
             pose_rx: channel().1,
@@ -206,6 +239,8 @@ impl Default for ModelsPanel {
             edit_mode: ModelEditMode::Positions,
             texture_name: String::new(),
             pending_preview: None,
+            import_obj_path: String::new(),
+            import_draw: 0,
             anim: Default::default(),
             model_loaded: false,
         }
@@ -240,20 +275,13 @@ impl ModelsPanel {
         });
     }
 
-    fn refresh(&mut self, app: &ViewerApp) {
-        let Some(data) = app.data() else { return };
-        self.list = data.models.search(&self.query, self.category.as_deref());
-        self.sort_list(data);
-        self.dirty = false;
-    }
-
     fn start_load(&mut self, pool: &crate::utils::Pool, index: usize, path: &std::path::Path) {
         if self.selected == Some(index) && self.mesh.is_some() && self.loading.is_none() {
             return;
         }
         self.selected = Some(index);
         self.loading = Some(index);
-        self.detail.clear();
+        self.texture_name.clear();
         let (tx, rx) = channel();
         self.rx = rx;
         let path = path.to_path_buf();
@@ -263,9 +291,8 @@ impl ModelsPanel {
         });
     }
 
-    fn poll(&mut self, data: Option<&crate::app::Data>) {
+    fn poll(&mut self) {
         let Ok((index, result)) = self.rx.try_recv() else { return };
-        let _ = data;
         self.loading = None;
         if self.selected != Some(index) {
             return;
@@ -274,43 +301,12 @@ impl ModelsPanel {
             Ok(mesh) => {
                 self.camera.frame(&mesh.bounds);
                 self.stats = format!(
-                    "{}  \u{b7}  {}{}  \u{b7}  {} tris  \u{b7}  {} verts",
-                    mesh.material,
+                    "{}{}  ·  {} tris  ·  {} verts",
                     human_count(mesh.parts),
                     if mesh.parts == 1 { " mesh" } else { " meshes" },
                     human_count(mesh.triangle_count),
                     human_count(mesh.vertex_count)
                 );
-                if let Some(data) = data {
-                    if let Some(model) = data.models.items.get(index) {
-                        self.detail = vec![
-                            ("model".into(), model.name.clone()),
-                            ("in-game name".into(), model.display_name.clone().unwrap_or_else(|| "-".into())),
-                            ("category".into(), model.category.clone()),
-                            ("meshes / objects".into(), human_count(mesh.parts)),
-                            ("triangles".into(), human_count(mesh.triangle_count)),
-                            ("vertices".into(), human_count(mesh.vertex_count)),
-                            ("dimensions".into(), mesh.dims_text()),
-                            ("raw extents".into(), {
-                                let s = mesh.raw_bounds.size();
-                                format!("{:.2} x {:.2} x {:.2}", s.x, s.y, s.z)
-                            }),
-                            ("sidecar files".into(), model.sidecars()),
-                            ("directory".into(), model.rel_dir.clone()),
-                            ("source".into(), model.obj.to_string_lossy().into_owned()),
-                        ];
-                        if mesh.non_finite > 0 || mesh.outliers > 0 {
-                            self.detail.push((
-                                "data repair".into(),
-                                format!(
-                                    "{} non-finite and {} stray vertices ignored when framing",
-                                    human_count(mesh.non_finite),
-                                    human_count(mesh.outliers)
-                                ),
-                            ));
-                        }
-                    }
-                }
                 self.mesh = Some(Arc::new(mesh));
                 self.mesh_id = self.mesh_id.wrapping_add(1);
                 self.pose = None;
@@ -320,24 +316,86 @@ impl ModelsPanel {
         }
     }
 
-    fn load_catalog(&mut self, app: &ViewerApp) {
-        if self.catalog.is_some() {
+    /// Bakes the selected pose with `tools/face_expressions.py` on the pool.
+    fn bake_pose(
+        &mut self,
+        pool: &crate::utils::Pool,
+        root: &Path,
+        model: &crate::data::models::Model,
+        index: usize,
+        pose: Pose,
+    ) {
+        let Some(bch) = source_bch(root, &model.rel_dir, &model.name) else { return };
+        let out = std::env::temp_dir().join(format!("dqxi_face_{}_{index}.png", model.name));
+        let tool = root.join("tools").join("face_expressions.py");
+        let (tx, rx) = channel();
+        self.pose_rx = rx;
+        let id = self.mesh_id;
+        self.stats = format!("baking expression #{index}…");
+        pool.submit(move || {
+            let result = std::process::Command::new("python")
+                .arg(&tool)
+                .arg("bake")
+                .arg(&bch)
+                .arg(format!("--eyes={},{}", pose.eyes.0, pose.eyes.1))
+                .arg(format!("--mouth={},{}", pose.mouth.0, pose.mouth.1))
+                .arg("--out")
+                .arg(&out)
+                .output()
+                .map_err(|e| format!("cannot run python: {e}"))
+                .and_then(|o| {
+                    if o.status.success() {
+                        Ok(out)
+                    } else {
+                        Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
+                    }
+                });
+            let _ = tx.send((id, result));
+        });
+    }
+
+    /// Swaps the face texture once a bake finishes.
+    fn poll_pose(&mut self) {
+        let Ok((id, result)) = self.pose_rx.try_recv() else { return };
+        if id != self.mesh_id {
             return;
         }
-        let path = app.dirs.models.join("MODELS_CATALOG.md");
-        self.catalog = Some(read_text(&path).unwrap_or_else(|e| format!("catalog unavailable: {e}")));
-    }
-}
-
-struct CatalogText {
-    state: crate::ui::TextState,
-}
-
-impl CatalogText {
-    fn ensure(&mut self, text: &str) {
-        if self.state.lines.is_empty() {
-            self.state.set(text, crate::ui::Lang::Plain);
+        match result {
+            Ok(png) => {
+                if let Some(mesh) = self.mesh.as_ref() {
+                    let mut mesh = (**mesh).clone();
+                    for group in &mut mesh.groups {
+                        let is_face = group
+                            .texture_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().contains("_composite") || n.to_string_lossy().starts_with("dqxi_face_"))
+                            .unwrap_or(false);
+                        if is_face {
+                            group.texture_path = Some(png.clone());
+                        }
+                    }
+                    self.mesh = Some(Arc::new(mesh));
+                    self.mesh_id = self.mesh_id.wrapping_add(1);
+                    self.stats = "expression applied".into();
+                }
+            }
+            Err(e) => self.stats = format!("expression bake failed: {e}"),
         }
+    }
+
+    fn has_layered_face(&self) -> bool {
+        self.mesh.as_ref().is_some_and(|m| {
+            m.groups.iter().any(|g| {
+                g.texture_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|n| {
+                        let n = n.to_string_lossy();
+                        n.contains("_composite") || n.starts_with("dqxi_face_")
+                    })
+            })
+        })
     }
 }
 
@@ -377,7 +435,6 @@ pub fn open_file_in_blender(source: &Path) -> Result<(), String> {
     })?;
     let is_gltf = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("gltf") || e.eq_ignore_ascii_case("glb"));
     let import = if is_gltf { "bpy.ops.import_scene.gltf" } else { "bpy.ops.wm.obj_import" };
-    // no bone-shape spheres (and no glTF_not_exported collection): joints stay plain sticks
     let extra = if is_gltf { ", disable_bone_shape=True" } else { "" };
     let script = std::env::temp_dir().join("dqxi_open_in_blender.py");
     let path = source.to_string_lossy().replace('\\', "/");
@@ -386,23 +443,19 @@ pub fn open_file_in_blender(source: &Path) -> Result<(), String> {
         format!(
             r#"import bpy
 def load():
-  # read_homefile(use_empty) breaks the glTF importer (context.object missing): clear the default scene instead
   for ob in list(bpy.data.objects):
     bpy.data.objects.remove(ob)
   {import}(filepath={path:?}{extra})
   tidy()
   return None
 def tidy():
-  # parts the game hides by default (alternate hand poses) come in hidden
   for ob in bpy.context.scene.objects:
-      # the glTF importer's bone-display helper (an icosphere at the origin), not part of the model
       if ob.get("dqxi_hidden") or (ob.type == 'MESH' and ob.name.startswith("Icosphere") and not ob.vertex_groups):
           ob.hide_set(True)
           ob.hide_render = True
       if ob.type == 'ARMATURE':
           ob.show_in_front = True
           ob.data.display_type = 'STICK'
-          # the importer plays the alphabetically first clip (often an aim pose): start on an idle instead
           acts = list(bpy.data.actions)
           idle = next((a for a in acts if a.name.endswith("idle0")), None) or next((a for a in acts if "idle" in a.name), None) or (acts[0] if acts else None)
           if idle is not None:
@@ -423,7 +476,7 @@ class DQXI_OT_play(bpy.types.Operator):
         if ob is None or ob.type != 'ARMATURE' or act is None:
             return {{'CANCELLED'}}
         ad = ob.animation_data_create()
-        ad.use_nla = False  # the importer also put every clip on an NLA track: play just this one
+        ad.use_nla = False
         ad.action = act
         if hasattr(ad, "action_slot") and len(getattr(ad, "action_suitable_slots", [])):
             ad.action_slot = ad.action_suitable_slots[0]
@@ -469,8 +522,7 @@ bpy.app.timers.register(frame, first_interval=1.0)
 }
 
 pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
-    // A replacement wrote a fresh OBJ next to the patched BCH; load it as the
-    // viewport mesh so the edit is visible without leaving the panel.
+    // Load newly baked replacement OBJ if one just finished.
     if let Some(path) = app.panels.models.pending_preview.take() {
         if let Some(index) = app.panels.models.selected {
             let pool = &app.pool;
@@ -479,357 +531,833 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
             panel.start_load(pool, index, &path);
         }
     }
-    {
-        let panel = &mut app.panels.models;
-        let data = app.data.as_deref();
-        panel.poll(data);
-    }
+
+    app.panels.models.poll();
+    app.panels.models.poll_pose();
 
     if !app.data().is_some_and(|d| d.models.ready) {
-        ui.label(theme::dim_label("indexing models\u{2026}"));
+        ui.centered_and_justified(|ui| {
+            ui.label(theme::dim_label("Indexing models…"));
+        });
         return;
     }
-    if app.panels.models.dirty {
-        let panel = &mut app.panels.models;
-        let Some(data) = app.data.as_deref() else { return };
-        panel.list = data.models.search(&panel.query, panel.category.as_deref());
-        panel.sort_list(data);
-        panel.dirty = false;
-        let auto = panel.selected.is_none().then(|| panel.list.first().copied()).flatten();
-        if panel.request.is_none() {
-            if let Some(index) = auto {
-                let path = data.models.items[index].obj.clone();
-                panel.start_load(&app.pool, index, &path);
-            }
-        }
-        if let Some(name) = panel.request.take() {
-            let found = panel
-                .list
+
+    // Resolve external cross-panel navigation requests before filtering.
+    if let Some(req_name) = app.panels.models.request.take() {
+        if let Some(data) = app.data.as_deref() {
+            let panel = &mut app.panels.models;
+            let found = data
+                .models
+                .items
                 .iter()
-                .copied()
-                .find(|i| data.models.items[*i].name.eq_ignore_ascii_case(&name))
+                .position(|m| m.name.eq_ignore_ascii_case(&req_name))
                 .or_else(|| {
+                    let q = req_name.to_lowercase();
                     data.models
                         .items
                         .iter()
-                        .position(|m| m.name.eq_ignore_ascii_case(&name))
+                        .position(|m| m.name.to_lowercase().contains(&q))
                 });
             if let Some(index) = found {
+                panel.category = None;
+                panel.query.clear();
+                panel.dirty = true;
+                panel.tab = Tab::Viewport;
+                panel.scroll_to_selected = true;
                 let path = data.models.items[index].obj.clone();
+                panel.stats = format!("Loading {}…", data.models.items[index].name);
                 panel.start_load(&app.pool, index, &path);
             }
         }
     }
 
-    ui.horizontal(|ui| {
-        ui.label(theme::heading("Model library"));
-        ui.label(theme::faint_label("extracted NW4C meshes, grouped by category"));
-    });
-    ui.separator();
-
-    egui::Panel::left("models_list")
-        .exact_size(330.0)
-        .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::same(8)))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let changed = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut app.panels.models.query)
-                            .hint_text("Search models\u{2026}"),
-                    )
-                    .changed();
-                if changed {
-                    app.panels.models.dirty = true;
-                }
-                if ui.button("\u{2715}").on_hover_text("clear filter").clicked() {
-                    app.panels.models.query.clear();
-                    app.panels.models.category = None;
-                    app.panels.models.dirty = true;
-                }
-            });
-            let categories: Vec<(String, usize)> = app
-                .data()
-                .map(|d| d.models.categories().to_vec())
-                .unwrap_or_default();
-            let label = app
-                .panels
-                .models
-                .category
-                .clone()
-                .unwrap_or_else(|| "All categories".into());
-            egui::ComboBox::from_id_salt("model_category")
-                .selected_text(label)
-                .width(ui.available_width())
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(app.panels.models.category.is_none(), "All categories").clicked() {
-                        app.panels.models.category = None;
-                        app.panels.models.dirty = true;
-                    }
-                    for (name, count) in categories {
-                        let selected = app.panels.models.category.as_deref() == Some(name.as_str());
-                        if ui.selectable_label(selected, format!("{name}  ({count})")).clicked() {
-                            app.panels.models.category = Some(name);
-                            app.panels.models.dirty = true;
-                        }
-                    }
-                });
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("model_sort")
-                    .selected_text(match app.panels.models.sort {
-                        SortKey::Name => "Sort: name",
-                        SortKey::Category => "Sort: category",
-                        SortKey::Size => "Sort: size",
-                    })
-                    .show_ui(ui, |ui| {
-                        for (key, label) in [(SortKey::Name, "Name"), (SortKey::Category, "Category"), (SortKey::Size, "Size")] {
-                            if ui.selectable_label(app.panels.models.sort == key, label).clicked() {
-                                app.panels.models.sort = key;
-                                app.panels.models.dirty = true;
-                            }
-                        }
-                    });
-                if ui.button(if app.panels.models.sort_desc { "Descending" } else { "Ascending" }).clicked() {
-                    app.panels.models.sort_desc = !app.panels.models.sort_desc;
-                    app.panels.models.dirty = true;
-                }
-            });
-            ui.separator();
-            let total = app.data().map(|d| d.models.items.len()).unwrap_or(0);
-            ui.label(theme::faint_label(format!(
-                "{} of {} models",
-                human_count(app.panels.models.list.len()),
-                human_count(total)
-            )));
-            let selected = app.panels.models.selected;
-            let list = app.panels.models.list.clone();
-            let mut clicked = None;
-            let nav = crate::ui::list_nav(ui.ctx(), &list, selected.as_ref());
-            if let Some((item, _)) = &nav {
-                clicked = Some(item.clone());
-            }
-            let nav_row = nav.map(|(_, r)| r);
-            use egui_extras::{Column, TableBuilder};
-            use crate::ui::TableNav;
-            TableBuilder::new(ui)
-                .id_salt("models_list_scroll")
-                .nav_scroll(nav_row)
-                .striped(true)
-                .resizable(true)
-                .sense(egui::Sense::click())
-                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .auto_shrink([false, false])
-                .column(Column::remainder().at_least(110.0))
-                .column(Column::initial(100.0).at_least(70.0))
-                .column(Column::exact(78.0))
-                .header(20.0, |mut header| {
-                    for title in ["Model", "Category", "OBJ"] {
-                        header.col(|ui| {
-                            ui.label(theme::faint_label(title));
-                        });
-                    }
-                })
-                .body(|body| {
-                    body.rows(18.0, list.len(), |mut row| {
-                        let index = list[row.index()];
-                        let Some(model) = app.data.as_deref().and_then(|d| d.models.items.get(index))
-                        else {
-                            return;
-                        };
-                        row.set_selected(selected == Some(index));
-                        row.col(|ui| {
-                            let label = model.display_name.clone().unwrap_or_else(|| model.name.clone());
-                            let resp = ui.label(egui::RichText::new(label).size(12.0));
-                            if model.display_name.is_some() {
-                                resp.on_hover_text(format!("model id: {}", model.name));
-                            }
-                        });
-                        row.col(|ui| {
-                            ui.label(theme::dim_label(model.category.clone()));
-                        });
-                        row.col(|ui| {
-                            ui.label(theme::faint_label(human_size(model.size)));
-                        });
-                        if row.response().clicked() {
-                            clicked = Some(index);
-                        }
-                    });
-                });
-            if let Some(index) = clicked {
-                let path = app
-                    .data()
-                    .and_then(|d| d.models.items.get(index))
-                    .map(|m| m.obj.clone());
-                let name = app
-                    .data()
-                    .and_then(|d| d.models.items.get(index))
-                    .map(|m| m.name.clone())
-                    .unwrap_or_default();
-                let panel = &mut app.panels.models;
-                panel.stats = format!("Loading {name}\u{2026}");
-                if let Some(path) = path {
+    if app.panels.models.dirty {
+        if let Some(data) = app.data.as_deref() {
+            let panel = &mut app.panels.models;
+            panel.list = data.models.search(&panel.query, panel.category.as_deref());
+            panel.sort_list(data);
+            panel.dirty = false;
+            if panel.selected.is_none() {
+                if let Some(index) = panel.list.first().copied() {
+                    let path = data.models.items[index].obj.clone();
+                    panel.stats = format!("Loading {}…", data.models.items[index].name);
                     panel.start_load(&app.pool, index, &path);
                 }
             }
+        }
+    }
+
+    // Unconditional background job polling so replace/export completes across tabs.
+    {
+        let root = app.dirs.root.clone();
+        let panel = &mut app.panels.models;
+        if panel.tools.job.poll() {
+            panel.tools.message = panel.tools.job.message.clone();
+            panel.tools.error = panel.tools.job.error.clone();
+            if let Some(path) = panel.tools.preview_path(&root) {
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("obj")) {
+                    panel.pending_preview = Some(path);
+                }
+            }
+            app.status = match panel.tools.error.clone() {
+                Some(error) => format!("replace failed: {error}"),
+                None => panel.tools.message.clone(),
+            };
+        }
+    }
+
+    // Global viewport shortcuts when not typing into a field.
+    if !ui.ctx().egui_wants_keyboard_input() {
+        let p = &mut app.panels.models;
+        if ui.input(|i| i.key_pressed(egui::Key::F)) {
+            if let Some(mesh) = &p.mesh {
+                p.camera.frame(&mesh.bounds);
+            }
+        } else if ui.input(|i| i.key_pressed(egui::Key::W)) {
+            p.wireframe = !p.wireframe;
+        } else if ui.input(|i| i.key_pressed(egui::Key::G)) {
+            p.show_grid = !p.show_grid;
+        } else if ui.input(|i| i.key_pressed(egui::Key::H)) {
+            p.show_hidden = !p.show_hidden;
+        }
+    }
+
+    if app.panels.models.show_left_dock {
+        egui::Panel::left("models_list")
+            .resizable(true)
+            .default_size(284.0)
+            .size_range(230.0..=400.0)
+            .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::same(8)))
+            .show(ui, |ui| show_left_dock(app, ui));
+    }
+
+    if app.panels.models.show_right_dock {
+        egui::Panel::right("models_inspector")
+            .resizable(true)
+            .default_size(320.0)
+            .size_range(260.0..=460.0)
+            .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::same(8)))
+            .show(ui, |ui| show_right_dock(app, ui));
+    }
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(theme::BG))
+        .show(ui, |ui| show_center(app, ui));
+}
+
+fn show_left_dock(app: &mut ViewerApp, ui: &mut egui::Ui) {
+    let Some(data) = app.data.as_deref() else { return };
+    let p = &mut app.panels.models;
+
+    if asset_chrome::search_bar(ui, &mut p.query, "Search name, ID, category…") {
+        p.dirty = true;
+    }
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        if let Some(c) = icons::segmented(
+            ui,
+            &[
+                ("Name", p.sort == SortKey::Name, true, "Sort alphabetically"),
+                ("Category", p.sort == SortKey::Category, true, "Sort by model category"),
+                ("Size", p.sort == SortKey::Size, true, "Sort by OBJ size"),
+            ],
+        ) {
+            p.sort = match c {
+                1 => SortKey::Category,
+                2 => SortKey::Size,
+                _ => SortKey::Name,
+            };
+            p.dirty = true;
+        }
+        if asset_chrome::toggle_pill(
+            ui,
+            if p.sort_desc { "Desc" } else { "Asc" },
+            p.sort_desc,
+            "Toggle ascending/descending order",
+        )
+        .clicked()
+        {
+            p.sort_desc = !p.sort_desc;
+            p.dirty = true;
+        }
+        if (!p.query.is_empty() || p.category.is_some()) && ui.link("Reset").clicked() {
+            p.reset();
+        }
+    });
+
+    ui.add_space(6.0);
+
+    // Colored Category Chip Card
+    let cats = data.models.categories();
+    let mut ordered: Vec<(String, usize)> = Vec::new();
+    for g in CATEGORY_ORDER {
+        if let Some((_, c)) = cats.iter().find(|(n, _)| n == g) {
+            ordered.push(((*g).to_string(), *c));
+        }
+    }
+    for (n, c) in cats {
+        if !ordered.iter().any(|(g, _)| g == n) {
+            ordered.push((n.clone(), *c));
+        }
+    }
+    let total_all = data.models.items.len();
+
+    asset_chrome::category_card_frame().show(ui, |ui| {
+        ui.label(egui::RichText::new("Categories").size(11.5).strong().color(theme::TEXT_DIM));
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            if asset_chrome::category_chip(
+                ui,
+                &format!("All ({})", human_count(total_all)),
+                theme::ACCENT,
+                p.category.is_none(),
+            )
+            .clicked()
+            {
+                p.category = None;
+                p.dirty = true;
+            }
+            for (cat, count) in &ordered {
+                let active = p.category.as_deref() == Some(cat.as_str());
+                let (_, col) = category_style(cat);
+                if asset_chrome::category_chip(ui, &format!("{cat} ({})", human_count(*count)), col, active)
+                    .clicked()
+                {
+                    p.category = if active { None } else { Some(cat.clone()) };
+                    p.dirty = true;
+                }
+            }
+        });
+    });
+
+    ui.add_space(5.0);
+    ui.label(theme::faint_label(format!(
+        "Showing {} / {} models",
+        human_count(p.list.len()),
+        human_count(total_all),
+    )));
+    ui.add_space(2.0);
+
+    let selected = p.selected;
+    let list = p.list.clone();
+    let mut clicked: Option<usize> = None;
+    let row_h = 38.0;
+
+    let mut scroll_row = std::mem::take(&mut p.scroll_to_selected)
+        .then(|| selected.and_then(|s| list.iter().position(|&v| v == s)))
+        .flatten();
+    if let Some((item, nav_row)) = crate::ui::list_nav(ui.ctx(), &list, selected.as_ref()) {
+        clicked = Some(item);
+        scroll_row = Some(nav_row);
+        p.catalog_nav_row = Some(nav_row);
+    }
+
+    crate::ui::show_rows_scrolled(
+        ui,
+        "models_list_scroll",
+        row_h,
+        2.0,
+        list.len(),
+        scroll_row,
+        |ui, range| {
+            for r in range {
+                let index = list[r];
+                let Some(m) = data.models.items.get(index) else { continue };
+                let (tag, col) = category_style(&m.category);
+                let title = m.display_name.as_deref().unwrap_or(&m.name);
+                let mut sub = format!("{} · {}", m.name, human_size(m.size));
+                if m.has_gltf {
+                    sub.push_str(" · glTF");
+                }
+                let dot = (app.panels.models.loading == Some(index)).then_some(theme::INFO);
+                let resp = asset_chrome::list_row(ui, tag, col, title, &sub, selected == Some(index), dot);
+                if resp.clicked() {
+                    clicked = Some(index);
+                }
+            }
+        },
+    );
+
+    if let Some(index) = clicked {
+        if let Some(m) = data.models.items.get(index) {
+            let path = m.obj.clone();
+            let name = m.name.clone();
+            app.panels.models.stats = format!("Loading {name}…");
+            app.panels.models.start_load(&app.pool, index, &path);
+        }
+    }
+}
+
+fn show_right_dock(app: &mut ViewerApp, ui: &mut egui::Ui) {
+    let model = app
+        .panels
+        .models
+        .selected
+        .and_then(|i| app.data.as_deref().and_then(|d| d.models.items.get(i)))
+        .cloned();
+    let Some(model) = model else {
+        ui.centered_and_justified(|ui| {
+            ui.label(theme::dim_label("Select a model in the list to inspect or replace it."));
+        });
+        return;
+    };
+
+    let replace_busy = app.panels.models.tools.job.running;
+    let replace_lbl = if replace_busy { "Replace (running…)" } else { "Replace & Import" };
+    if let Some(c) = icons::segmented(
+        ui,
+        &[
+            ("Inspector", app.panels.models.right_tab == RightTab::Inspector, true, "Inspect model metadata, geometry & materials"),
+            (replace_lbl, app.panels.models.right_tab == RightTab::Replace, true, "Export, patch retail BCH, or import custom OBJ"),
+        ],
+    ) {
+        app.panels.models.right_tab = if c == 0 { RightTab::Inspector } else { RightTab::Replace };
+    }
+    ui.add_space(6.0);
+
+    let mut jump_texture: Option<String> = None;
+    let root = app.dirs.root.clone();
+
+    egui::ScrollArea::vertical()
+        .id_salt("models_right_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| match app.panels.models.right_tab {
+            RightTab::Inspector => {
+                egui::CollapsingHeader::new(egui::RichText::new("Model").strong())
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        asset_chrome::kv_grid(
+                            ui,
+                            "mdl_meta_kv",
+                            &[
+                                ("title", model.display_name.clone().unwrap_or_else(|| "-".into())),
+                                ("model id", model.name.clone()),
+                                ("category", model.category.clone()),
+                                ("obj size", human_size(model.size)),
+                                ("sidecars", model.sidecars()),
+                                ("directory", model.rel_dir.clone()),
+                            ],
+                        );
+                    });
+
+                if let Some(mesh) = app.panels.models.mesh.clone() {
+                    egui::CollapsingHeader::new(egui::RichText::new("Geometry").strong())
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let s = mesh.raw_bounds.size();
+                            asset_chrome::kv_grid(
+                                ui,
+                                "mdl_geom_kv",
+                                &[
+                                    ("triangles", human_count(mesh.triangle_count)),
+                                    ("vertices", human_count(mesh.vertex_count)),
+                                    ("parts", mesh.parts.to_string()),
+                                    ("materials", mesh.groups.len().to_string()),
+                                    ("primary mtl", mesh.material.clone()),
+                                    ("dimensions", mesh.dims_text()),
+                                    ("raw extents", format!("{:.2} x {:.2} x {:.2}", s.x, s.y, s.z)),
+                                ],
+                            );
+                            if mesh.non_finite > 0 || mesh.outliers > 0 {
+                                ui.add_space(3.0);
+                                ui.colored_label(
+                                    theme::WARN,
+                                    format!(
+                                        "{} non-finite and {} stray vertices ignored when framing",
+                                        human_count(mesh.non_finite),
+                                        human_count(mesh.outliers)
+                                    ),
+                                );
+                            }
+                        });
+
+                    egui::CollapsingHeader::new(egui::RichText::new(format!("Materials ({})", mesh.groups.len())).strong())
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for (i, g) in mesh.groups.iter().enumerate() {
+                                let title = if g.material.is_empty() {
+                                    format!("material {i}")
+                                } else {
+                                    g.material.clone()
+                                };
+                                egui::CollapsingHeader::new(title)
+                                    .id_salt(("model_material", i))
+                                    .show(ui, |ui| {
+                                        let tex = g
+                                            .texture_path
+                                            .as_ref()
+                                            .and_then(|p| p.file_name())
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| "none".into());
+                                        asset_chrome::kv_grid(
+                                            ui,
+                                            ("mdl_mat_kv", i),
+                                            &[
+                                                ("texture", tex),
+                                                ("blend", format!("{:?}", g.blend)),
+                                                ("alpha cutoff", format!("{:.2}", g.alpha_cutoff)),
+                                                ("hidden", g.hidden.to_string()),
+                                                ("triangles", human_count(g.index_count / 3)),
+                                            ],
+                                        );
+                                        if let Some(stem) = g
+                                            .texture_path
+                                            .as_ref()
+                                            .and_then(|p| p.file_stem())
+                                            .map(|s| s.to_string_lossy().into_owned())
+                                        {
+                                            if ui.link("Inspect texture ->").clicked() {
+                                                jump_texture = Some(stem);
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                }
+
+                egui::CollapsingHeader::new(egui::RichText::new("Quick Actions").strong())
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Open in Blender").clicked() {
+                                match open_in_blender(&model.obj) {
+                                    Ok(()) => app.status = "opened model in Blender".into(),
+                                    Err(e) => app.status = e,
+                                }
+                            }
+                            if ui
+                                .button("Export glTF/OBJ…")
+                                .on_hover_text("Re-export the BCH to build/exports/models")
+                                .clicked()
+                            {
+                                if let Some(asset) = bch_asset(&model) {
+                                    app.panels.models.tools.start_export(&root, "model", &asset);
+                                    app.panels.models.right_tab = RightTab::Replace;
+                                } else {
+                                    app.status = "this model is not in the game_assets/packs tree".into();
+                                }
+                            }
+                        });
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Copy OBJ path").clicked() {
+                                ui.ctx().copy_text(model.obj.to_string_lossy().into_owned());
+                                app.status = "copied OBJ path".into();
+                            }
+                            if let Some(bch) = source_bch(&root, &model.rel_dir, &model.name) {
+                                if ui.button("Copy BCH path").clicked() {
+                                    ui.ctx().copy_text(bch.to_string_lossy().into_owned());
+                                    app.status = "copied source BCH path".into();
+                                }
+                            }
+                        });
+                    });
+            }
+            RightTab::Replace => {
+                egui::CollapsingHeader::new(egui::RichText::new("Patch Retail BCH").strong())
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let Some(asset) = bch_asset(&model) else {
+                            ui.label(theme::faint_label(
+                                "This model is outside game_assets/packs, so it has no retail BCH to patch.",
+                            ));
+                            return;
+                        };
+                        let names = app
+                            .panels
+                            .models
+                            .mesh
+                            .as_ref()
+                            .map(|m| texture_names(m))
+                            .unwrap_or_default();
+                        let panel = &mut app.panels.models;
+                        if panel.texture_name.is_empty() {
+                            if let Some(first) = names.first() {
+                                panel.texture_name = first.clone();
+                            }
+                        }
+
+                        if let Some(c) = icons::segmented(
+                            ui,
+                            &[
+                                ("Positions", panel.edit_mode == ModelEditMode::Positions, true, "Patch edited OBJ vertex positions"),
+                                ("Indices", panel.edit_mode == ModelEditMode::Indices, true, "Patch edited OBJ triangle indices"),
+                                ("Texture", panel.edit_mode == ModelEditMode::Texture, true, "Replace an embedded BCH texture from PNG"),
+                            ],
+                        ) {
+                            panel.edit_mode = match c {
+                                1 => ModelEditMode::Indices,
+                                2 => ModelEditMode::Texture,
+                                _ => ModelEditMode::Positions,
+                            };
+                        }
+
+                        if panel.edit_mode == ModelEditMode::Texture {
+                            ui.add_space(4.0);
+                            egui::ComboBox::from_id_salt("model_edit_texture")
+                                .selected_text(if panel.texture_name.is_empty() {
+                                    "choose texture".to_string()
+                                } else {
+                                    panel.texture_name.clone()
+                                })
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    for name in &names {
+                                        if ui.selectable_label(&panel.texture_name == name, name).clicked() {
+                                            panel.texture_name = name.clone();
+                                        }
+                                    }
+                                });
+                        }
+
+                        ui.add_space(4.0);
+                        let hint = match panel.edit_mode {
+                            ModelEditMode::Positions => "edited .obj path (vertex order/count must not change)",
+                            ModelEditMode::Indices => "edited .obj path (face count must not change)",
+                            ModelEditMode::Texture => "edited .png path (keep the texture's dimensions)",
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut panel.tools.import_path)
+                                .hint_text(hint)
+                                .desired_width(f32::INFINITY),
+                        );
+
+                        ui.add_space(4.0);
+                        asset_chrome::category_card_frame().show(ui, |ui| {
+                            ui.label(theme::faint_label(match panel.edit_mode {
+                                ModelEditMode::Positions => "Export to glTF/OBJ, move vertices in Blender keeping vertex count identical; bone-placed parts convert back automatically.",
+                                ModelEditMode::Indices => "Only triangle indices change; vertex buffers, materials & UVs stay intact. Retopologise within the existing index budget.",
+                                ModelEditMode::Texture => "PNG re-encodes to the embedded texture's original PICA format (ETC1/ETC1A4/RGB565/…).",
+                            }));
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button("Export…")
+                                .on_hover_text("Re-export the BCH to glTF + OBJ + textures")
+                                .clicked()
+                            {
+                                panel.tools.start_export(&root, "model", &asset);
+                            }
+                            let family = if panel.edit_mode == ModelEditMode::Texture {
+                                "model-texture"
+                            } else {
+                                "model"
+                            };
+                            let mut extra: Vec<String> = Vec::new();
+                            match panel.edit_mode {
+                                ModelEditMode::Indices => extra.push("--indices".into()),
+                                ModelEditMode::Texture => {
+                                    extra.push("--texture".into());
+                                    extra.push(panel.texture_name.clone());
+                                }
+                                ModelEditMode::Positions => {}
+                            }
+                            if ui.button("Replace + preview").clicked() {
+                                panel.tools.start_replace(&root, family, &asset, extra.clone(), false);
+                            }
+                            let busy = panel.tools.job.running;
+                            if asset_chrome::accent_button(
+                                ui,
+                                "Replace + save to mod",
+                                !busy,
+                                "Patch BCH and stage into mod/romfs",
+                            )
+                            .clicked()
+                            {
+                                panel.tools.start_replace(&root, family, &asset, extra, true);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let _ = panel.tools.show_status(ui, &root);
+                    });
+
+                ui.add_space(6.0);
+
+                egui::CollapsingHeader::new(egui::RichText::new("Import Custom OBJ Draw (model_import.py)").strong())
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let panel = &mut app.panels.models;
+                        ui.add(
+                            egui::TextEdit::singleline(&mut panel.import_obj_path)
+                                .hint_text("path to custom .obj")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(theme::faint_label("replace draw"));
+                            ui.add(egui::DragValue::new(&mut panel.import_draw).range(0..=200));
+                            if ui
+                                .button("Import OBJ -> BCH")
+                                .on_hover_text("Replaces that draw's geometry with the OBJ (tools/model_import.py, docs/MODEL_IMPORT.md); writes build/exports/models/<name>_import.bch")
+                                .clicked()
+                            {
+                                if let Some(bch) = source_bch(&root, &model.rel_dir, &model.name) {
+                                    let out_dir = root.join("build/exports/models");
+                                    let _ = std::fs::create_dir_all(&out_dir);
+                                    let out = out_dir.join(format!("{}_import.bch", model.name));
+                                    let result = std::process::Command::new("python")
+                                        .args(["tools/model_import.py"])
+                                        .arg(&bch)
+                                        .arg(&panel.import_obj_path)
+                                        .args(["--draw", &panel.import_draw.to_string(), "--out"])
+                                        .arg(&out)
+                                        .current_dir(&root)
+                                        .output();
+                                    app.status = match result {
+                                        Ok(o) if o.status.success() => format!("Imported into {} (stage via tools/new_map.py)", out.display()),
+                                        Ok(o) => format!("Import failed: {}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("")),
+                                        Err(e) => format!("Import failed: {e}"),
+                                    };
+                                } else {
+                                    app.status = "this model has no source BCH in game_data/packs".into();
+                                }
+                            }
+                        });
+                        ui.add_space(3.0);
+                        ui.label(theme::faint_label("New shapes keep the draw's material; textures and materials cannot be changed yet (CL3)."));
+                    });
+            }
         });
 
-    egui::Panel::right("models_inspector")
-        .exact_size(300.0)
-        .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::same(8)))
-        .show(ui, |ui| inspector(app, ui));
-    egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::same(8)))
-        .show(ui, |ui| {
+    if let Some(tex_stem) = jump_texture {
+        app.open_textures(&tex_stem, None);
+    }
+}
+
+fn show_center(app: &mut ViewerApp, ui: &mut egui::Ui) {
+    let model = app
+        .panels
+        .models
+        .selected
+        .and_then(|i| app.data.as_deref().and_then(|d| d.models.items.get(i)))
+        .cloned();
+
+    // 1. Raised Top Studio Toolbar
+    asset_chrome::toolbar_frame().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let p = &mut app.panels.models;
+            if let Some(c) = icons::segmented(
+                ui,
+                &[
+                    ("Viewport", p.tab == Tab::Viewport, true, "Interactive 3D OpenGL model viewport"),
+                    ("Catalog", p.tab == Tab::Catalog, true, "Sortable overview & breakdown of all extracted models"),
+                ],
+            ) {
+                p.tab = if c == 0 { Tab::Viewport } else { Tab::Catalog };
+            }
+
+            if p.tab == Tab::Viewport {
+                icons::vsep(ui);
+
+                if icons::icon_button(ui, Icon::Wireframe, p.wireframe, true, "Toggle wireframe overlay [W]").clicked() {
+                    p.wireframe = !p.wireframe;
+                }
+                if icons::icon_button(ui, Icon::Grid, p.show_grid, true, "Toggle ground grid [G]").clicked() {
+                    p.show_grid = !p.show_grid;
+                }
+                if icons::icon_button(ui, Icon::Axes, p.show_axes, true, "Toggle XYZ origin axes").clicked() {
+                    p.show_axes = !p.show_axes;
+                }
+                if asset_chrome::toggle_pill(ui, "Flat", p.flat, "Toggle flat vs smooth vertex normals").clicked() {
+                    p.flat = !p.flat;
+                }
+                if asset_chrome::toggle_pill(ui, "Highlight", p.highlight, "Highlight silhouette & edges").clicked() {
+                    p.highlight = !p.highlight;
+                }
+                if asset_chrome::toggle_pill(
+                    ui,
+                    "Hands",
+                    p.show_hidden,
+                    "Show hidden alternate hand pose meshes [H]",
+                )
+                .clicked()
+                {
+                    p.show_hidden = !p.show_hidden;
+                }
+
+                icons::vsep(ui);
+
+                if icons::icon_button(ui, Icon::Focus, false, p.mesh.is_some(), "Fit model bounds in view [F]").clicked() {
+                    if let Some(mesh) = &p.mesh {
+                        p.camera.frame(&mesh.bounds);
+                    }
+                }
+                if ui
+                    .add(egui::Button::new(egui::RichText::new("Reset").size(11.5)).min_size(Vec2::new(42.0, 24.0)))
+                    .on_hover_text("Reset orbit angle & fit model")
+                    .clicked()
+                {
+                    let (ih, iv) = (p.camera.invert_horizontal, p.camera.invert_vertical);
+                    p.camera = Camera::default();
+                    p.camera.invert_horizontal = ih;
+                    p.camera.invert_vertical = iv;
+                    if let Some(mesh) = &p.mesh {
+                        p.camera.frame(&mesh.bounds);
+                    }
+                }
+                if ui
+                    .add(egui::Button::new(egui::RichText::new("-").size(12.0)).min_size(Vec2::new(22.0, 24.0)))
+                    .on_hover_text("Zoom out")
+                    .clicked()
+                {
+                    p.camera.zoom_steps(-1.0);
+                }
+                if ui
+                    .add(egui::Button::new(egui::RichText::new("+").size(12.0)).min_size(Vec2::new(22.0, 24.0)))
+                    .on_hover_text("Zoom in")
+                    .clicked()
+                {
+                    p.camera.zoom_steps(1.0);
+                }
+            }
+
+            icons::vsep(ui);
+
+            let is_vp = p.tab == Tab::Viewport;
+            let mut show_left = p.show_left_dock;
+            let mut show_right = p.show_right_dock;
+            icons::icon_menu_button(ui, "model_view_menu", Icon::Eye, Some("View"), "Camera & dock options", |ui| {
+                if is_vp {
+                    ui.checkbox(&mut p.camera.invert_horizontal, "Invert horizontal orbit drag");
+                    ui.checkbox(&mut p.camera.invert_vertical, "Invert vertical orbit drag");
+                    ui.checkbox(&mut p.show_gl_stats, "Show OpenGL renderer diagnostics");
+                    ui.separator();
+                }
+                ui.checkbox(&mut show_left, "Show Model Browser dock");
+                ui.checkbox(&mut show_right, "Show Inspector & Replace dock");
+            });
+            p.show_left_dock = show_left;
+            p.show_right_dock = show_right;
+
+            // Right-aligned external tools + face expression selector
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(m) = &model {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("Export…").size(11.5)).min_size(Vec2::new(0.0, 24.0)))
+                        .on_hover_text("Re-export BCH to build/exports/models")
+                        .clicked()
+                    {
+                        if let Some(asset) = bch_asset(m) {
+                            let root = app.dirs.root.clone();
+                            app.panels.models.tools.start_export(&root, "model", &asset);
+                            app.panels.models.right_tab = RightTab::Replace;
+                        } else {
+                            app.status = "this model is not in the game_assets/packs tree".into();
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("Open in Blender").size(11.5)).min_size(Vec2::new(0.0, 24.0)))
+                        .on_hover_text("Open glTF/OBJ with materials & rigged idle action in Blender")
+                        .clicked()
+                    {
+                        match open_in_blender(&m.obj) {
+                            Ok(()) => app.status = "opened model in Blender".into(),
+                            Err(e) => app.status = e,
+                        }
+                    }
+
+                    let p = &mut app.panels.models;
+                    if p.tab == Tab::Viewport && p.has_layered_face() {
+                        let poses = p.poses.get_or_insert_with(|| load_poses(&app.dirs.models)).clone();
+                        let current = p.pose.unwrap_or(0);
+                        let mut chosen = None;
+                        egui::ComboBox::from_id_salt("face_pose")
+                            .selected_text(format!(
+                                "Expression: {}",
+                                if current == 0 { "default".to_string() } else { format!("#{current}") }
+                            ))
+                            .width(155.0)
+                            .show_ui(ui, |ui| {
+                                for (i, pose) in poses.iter().enumerate() {
+                                    if ui.selectable_label(current == i, pose.label(i)).clicked() {
+                                        chosen = Some(i);
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Bake a facial expression UV pose onto the face atlas");
+                        if let Some(i) = chosen {
+                            p.pose = Some(i);
+                            p.bake_pose(&app.pool, &app.dirs.root, m, i, poses[i]);
+                        }
+                    }
+                }
+            });
+        });
+    });
+
+    // 2. Dark Model Header & Animation Strip
+    if let Some(m) = &model {
+        asset_chrome::header_strip_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                let name = app
-                    .panels
-                    .models
-                    .selected
-                    .and_then(|i| app.data().and_then(|d| d.models.items.get(i)))
-                    .map(|m| m.name.clone())
-                    .unwrap_or_else(|| "No model selected".into());
-                ui.label(theme::heading(name));
-                ui.label(theme::dim_label(app.panels.models.stats.clone()));
+                let title = m.display_name.as_deref().unwrap_or(&m.name);
+                ui.label(egui::RichText::new(title).size(13.5).strong().color(theme::TEXT));
+                let (_, col) = category_style(&m.category);
+                asset_chrome::pill_badge(ui, &m.category, col);
+                ui.label(egui::RichText::new(&m.name).monospace().size(11.0).color(theme::TEXT_FAINT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Catalog").clicked() {
-                        app.panels.models.tab = Tab::Catalog;
-                    }
-                    if ui.button("Viewport").clicked() {
-                        app.panels.models.tab = Tab::Viewport;
-                    }
-                    let model = app
-                        .panels
-                        .models
-                        .selected
-                        .and_then(|i| app.data().and_then(|d| d.models.items.get(i)))
-                        .cloned();
-                    if let Some(model) = model {
-                        if ui
-                            .button("Export glTF/OBJ…")
-                            .on_hover_text("Re-export this BCH to build/exports/models")
-                            .clicked()
-                        {
-                            if let Some(asset) = bch_asset(&model) {
-                                let root = app.dirs.root.clone();
-                                app.panels.models.tools.start_export(&root, "model", &asset);
-                            } else {
-                                app.status = "this model is not in the game_assets/packs tree".into();
-                            }
-                        }
-                        if ui.button("Open in Blender").clicked() {
-                            match open_in_blender(&model.obj) {
-                                Ok(()) => app.status = "opened model in Blender".into(),
-                                Err(e) => app.status = e,
-                            }
-                        }
+                    ui.label(theme::dim_label(app.panels.models.stats.clone()));
+                });
+            });
+            if app.panels.models.tab == Tab::Viewport {
+                ui.add_space(2.0);
+                app.panels.models.anim.ui(ui, &app.pool, &app.dirs.root);
+            }
+        });
+    }
+
+    match app.panels.models.tab {
+        Tab::Viewport => show_viewport(app, ui, model.as_ref()),
+        Tab::Catalog => show_catalog(app, ui),
+    }
+}
+
+fn show_viewport(
+    app: &mut ViewerApp,
+    ui: &mut egui::Ui,
+    model: Option<&crate::data::models::Model>,
+) {
+    // Show GL bar only on explicit toggle or renderer error.
+    if let Ok(renderer) = app.renderer.lock() {
+        if app.panels.models.show_gl_stats || renderer.error.is_some() {
+            let err_msg = renderer.error.as_deref().unwrap_or("");
+            asset_chrome::category_card_frame().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::faint_label(format!(
+                        "GL {} · on GPU: {} · drawn: {} tris · paints: {} · {}",
+                        renderer.version.trim(),
+                        if renderer.has_mesh() { 1 } else { 0 },
+                        human_count(renderer.last_drawn),
+                        renderer.last_paints,
+                        renderer.mesh_label,
+                    )));
+                    if !err_msg.is_empty() {
+                        ui.colored_label(theme::ERR, format!("Error: {err_msg}"));
                     }
                 });
             });
-            ui.separator();
-            match app.panels.models.tab {
-                Tab::Viewport => viewport(app, ui),
-                Tab::Catalog => catalog(app, ui),
-            }
-        });
-}
-
-impl ModelsPanel {
-    /// Bakes the selected pose with tools/face_expressions.py on the pool.
-    fn bake_pose(&mut self, pool: &crate::utils::Pool, root: &Path, model: &crate::data::models::Model, index: usize, pose: Pose) {
-        let Some(bch) = source_bch(root, &model.rel_dir, &model.name) else { return };
-        let out = std::env::temp_dir().join(format!("dqxi_face_{}_{index}.png", model.name));
-        let tool = root.join("tools").join("face_expressions.py");
-        let (tx, rx) = channel();
-        self.pose_rx = rx;
-        let id = self.mesh_id;
-        self.stats = format!("baking expression #{index}\u{2026}");
-        pool.submit(move || {
-            let result = std::process::Command::new("python")
-                .arg(&tool)
-                .arg("bake")
-                .arg(&bch)
-                .arg(format!("--eyes={},{}", pose.eyes.0, pose.eyes.1))
-                .arg(format!("--mouth={},{}", pose.mouth.0, pose.mouth.1))
-                .arg("--out")
-                .arg(&out)
-                .output()
-                .map_err(|e| format!("cannot run python: {e}"))
-                .and_then(|o| {
-                    if o.status.success() {
-                        Ok(out)
-                    } else {
-                        Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
-                    }
-                });
-            let _ = tx.send((id, result));
-        });
-    }
-
-    /// Swaps the face texture once a bake finishes.
-    fn poll_pose(&mut self) {
-        let Ok((id, result)) = self.pose_rx.try_recv() else { return };
-        if id != self.mesh_id {
-            return; // a different model was loaded meanwhile
-        }
-        match result {
-            Ok(png) => {
-                if let Some(mesh) = self.mesh.as_ref() {
-                    let mut mesh = (**mesh).clone();
-                    for group in &mut mesh.groups {
-                        let is_face = group
-                            .texture_path
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .map(|n| n.to_string_lossy().contains("_composite") || n.to_string_lossy().starts_with("dqxi_face_"))
-                            .unwrap_or(false);
-                        if is_face {
-                            group.texture_path = Some(png.clone());
-                        }
-                    }
-                    self.mesh = Some(Arc::new(mesh));
-                    self.mesh_id = self.mesh_id.wrapping_add(1);
-                    self.stats = "expression applied".into();
-                }
-            }
-            Err(e) => self.stats = format!("expression bake failed: {e}"),
         }
     }
 
-    fn has_layered_face(&self) -> bool {
-        self.mesh.as_ref().is_some_and(|m| {
-            m.groups.iter().any(|g| {
-                g.texture_path
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .is_some_and(|n| {
-                        let n = n.to_string_lossy();
-                        n.contains("_composite") || n.starts_with("dqxi_face_")
-                    })
-            })
-        })
-    }
-}
-
-fn viewport(app: &mut ViewerApp, ui: &mut egui::Ui) {
-    app.panels.models.poll_pose();
-    // diagnostics first, so it is never clipped by the viewport
-    if let Ok(renderer) = app.renderer.lock() {
-        let error = renderer
-            .error
-            .as_ref()
-            .map(|e| format!("   ERROR: {e}"))
+    if std::mem::take(&mut app.panels.models.model_loaded) {
+        let (name, bch) = model
+            .map(|m| (m.name.clone(), source_bch(&app.dirs.root, &m.rel_dir, &m.name)))
             .unwrap_or_default();
-        ui.label(theme::faint_label(format!(
-            "GL {}  \u{b7}  on GPU: {}  \u{b7}  drawn: {} tris  \u{b7}  paints: {}  \u{b7}  {}{}",
-            renderer.version.trim(),
-            if renderer.has_mesh() { 1 } else { 0 },
-            human_count(renderer.last_drawn),
-            renderer.last_paints,
-            renderer.mesh_label,
-            error,
-        )));
+        let now = ui.ctx().input(|i| i.time);
+        app.panels.models.anim.model_changed(&app.dirs.root, &name, bch, now);
     }
-    // above the viewport, which takes all the space left below it
-    app.panels.models.anim.ui(ui, &app.pool, &app.dirs.root);
+
+    {
+        let panel = &mut app.panels.models;
+        if panel.anim.tick(ui.ctx(), panel.mesh.as_ref(), panel.mesh_id, &app.pool, &app.dirs.root) {
+            panel.mesh_id = panel.mesh_id.wrapping_add(1);
+        }
+    }
+
     let mut camera = app.panels.models.camera;
     let opts = RenderOptions {
         wireframe: app.panels.models.wireframe,
@@ -840,22 +1368,6 @@ fn viewport(app: &mut ViewerApp, ui: &mut egui::Ui) {
         show_hidden: app.panels.models.show_hidden,
         ..Default::default()
     };
-    let mut refresh = false;
-    if std::mem::take(&mut app.panels.models.model_loaded) {
-        let selected = app.panels.models.selected.and_then(|i| app.data.as_deref().and_then(|d| d.models.items.get(i)));
-        let (name, bch) = selected
-            .map(|m| (m.name.clone(), source_bch(&app.dirs.root, &m.rel_dir, &m.name)))
-            .unwrap_or_default();
-        let now = ui.ctx().input(|i| i.time);
-        app.panels.models.anim.model_changed(&app.dirs.root, &name, bch, now);
-    }
-    {
-        let panel = &mut app.panels.models;
-        if panel.anim.tick(ui.ctx(), panel.mesh.as_ref(), panel.mesh_id, &app.pool, &app.dirs.root) {
-            // back to the bind pose: re-upload the untouched mesh
-            panel.mesh_id = panel.mesh_id.wrapping_add(1);
-        }
-    }
     let posed = app.panels.models.anim.posed();
     let mesh = app
         .panels
@@ -863,10 +1375,19 @@ fn viewport(app: &mut ViewerApp, ui: &mut egui::Ui) {
         .mesh
         .as_ref()
         .map(|m| (app.panels.models.mesh_id, m.clone()));
-    let response = paint_mesh_viewport_posed(ui, app.renderer.clone(), &camera, opts, mesh, posed);
+
+    let avail = ui.available_size();
+    let vp_h = (avail.y - 24.0).max(120.0);
+    let response = ui
+        .allocate_ui(Vec2::new(avail.x, vp_h), |ui| {
+            paint_mesh_viewport_posed(ui, app.renderer.clone(), &camera, opts, mesh, posed)
+        })
+        .inner;
+
+    let mut refresh = false;
     if response.dragged_by(egui::PointerButton::Primary) {
         let d = response.drag_delta();
-        if d != egui::Vec2::ZERO {
+        if d != Vec2::ZERO {
             camera.orbit(d.x, d.y);
             refresh = true;
         }
@@ -875,7 +1396,7 @@ fn viewport(app: &mut ViewerApp, ui: &mut egui::Ui) {
         || response.dragged_by(egui::PointerButton::Middle)
     {
         let d = response.drag_delta();
-        if d != egui::Vec2::ZERO {
+        if d != Vec2::ZERO {
             camera.pan(d.x, d.y, response.rect.height());
             refresh = true;
         }
@@ -886,11 +1407,17 @@ fn viewport(app: &mut ViewerApp, ui: &mut egui::Ui) {
         refresh = true;
     }
     if response.double_clicked() {
+        let (ih, iv) = (camera.invert_horizontal, camera.invert_vertical);
         camera = Camera::default();
-        app.panels.models.frame_pending = true;
+        camera.invert_horizontal = ih;
+        camera.invert_vertical = iv;
+        if let Some(m) = &app.panels.models.mesh {
+            camera.frame(&m.bounds);
+        }
         refresh = true;
     }
     app.panels.models.camera = camera;
+
     if refresh {
         ui.ctx().request_repaint();
     }
@@ -899,343 +1426,265 @@ fn viewport(app: &mut ViewerApp, ui: &mut egui::Ui) {
     }
     if let Ok(renderer) = app.renderer.lock() {
         if !renderer.has_mesh() {
-            // first paint / upload still pending
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
         }
     }
 
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        let panel = &mut app.panels.models;
-        ui.checkbox(&mut panel.wireframe, "Wireframe");
-        ui.checkbox(&mut panel.show_grid, "Grid");
-        ui.checkbox(&mut panel.show_axes, "Axes");
-        ui.checkbox(&mut panel.flat, "Flat shading");
-        ui.checkbox(&mut panel.highlight, "Highlight");
-        ui.checkbox(&mut panel.show_hidden, "Hand variants")
-            .on_hover_text("Characters carry several hand poses; the game shows one. Tick to see them all.");
-        ui.checkbox(&mut panel.camera.invert_horizontal, "Invert horizontal drag")
-            .on_hover_text("Flip which way the model turns when you drag sideways");
-        ui.checkbox(&mut panel.camera.invert_vertical, "Invert vertical drag")
-            .on_hover_text("Flip which way the model tips when you drag up/down");
-        if ui.button("Reset view").clicked() {
-            panel.camera = Camera::default();
-            panel.frame_pending = true;
-        }
-        if ui.button("Fit").clicked() {
-            panel.frame_pending = true;
-        }
-        if panel.has_layered_face() {
-            let poses = panel.poses.get_or_insert_with(|| load_poses(&app.dirs.models)).clone();
-            let current = panel.pose.unwrap_or(0);
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt("face_pose")
-                .selected_text(format!("Expression: {}", if current == 0 { "default".to_string() } else { format!("#{current}") }))
-                .width(170.0)
-                .show_ui(ui, |ui| {
-                    for (i, pose) in poses.iter().enumerate() {
-                        if ui.selectable_label(current == i, pose.label(i)).clicked() {
-                            chosen = Some(i);
-                        }
-                    }
-                })
-                .response
-                .on_hover_text("Facial expressions used by the game's animations, most common first");
-            if let Some(i) = chosen {
-                let model = panel.selected.and_then(|s| app.data.as_deref().and_then(|d| d.models.items.get(s).cloned()));
-                if let Some(model) = model {
-                    panel.pose = Some(i);
-                    panel.bake_pose(&app.pool, &app.dirs.root, &model, i, poses[i]);
-                }
-            }
-        }
-        if ui.button("\u{2212}").on_hover_text("zoom out").clicked() {
-            panel.camera.zoom_steps(-1.0);
-        }
-        if ui.button("+").on_hover_text("zoom in").clicked() {
-            panel.camera.zoom_steps(1.0);
-        }
-        ui.label(theme::faint_label("drag: orbit  \u{b7}  right-drag: pan  \u{b7}  wheel: zoom  \u{b7}  double-click: reset"));
-    });
-    ui.add_space(4.0);
-    ui.separator();
-    let detail = app.panels.models.detail.clone();
-    egui::ScrollArea::vertical()
-        .id_salt("model_detail")
-        .max_height(170.0)
-        .show(ui, |ui| {
-            if detail.is_empty() {
-                ui.label(theme::faint_label("Select a model to inspect it."));
-            } else {
-                crate::ui::kv_rows(ui, &detail.iter().map(|(k, v)| (k.as_str(), v.clone())).collect::<Vec<_>>());
-            }
-        });
+    asset_chrome::bottom_hint_bar(
+        ui,
+        "Drag: orbit  ·  Right/Middle-drag: pan  ·  Wheel: zoom  ·  Double-click: reset  ·  W: wireframe  ·  G: grid  ·  H: hands  ·  F: fit  ·  Space: play",
+    );
+}
 
-    // ---- Replace workflow -------------------------------------------------
-    ui.separator();
-    ui.label(theme::heading("Replace model"));
-    let root = app.dirs.root.clone();
-    let model = app
-        .panels
-        .models
-        .selected
-        .and_then(|i| app.data().and_then(|d| d.models.items.get(i)))
-        .cloned();
-    let Some(model) = model else {
-        ui.label(theme::faint_label("Select a model first."));
-        return;
-    };
-    let Some(asset) = bch_asset(&model) else {
-        ui.label(theme::faint_label("This model is outside game_assets/packs, so it has no retail BCH to patch."));
-        return;
-    };
-    let names = app
-        .panels
-        .models
-        .mesh
-        .as_ref()
-        .map(|m| texture_names(m))
-        .unwrap_or_default();
-    let mut done: Option<String> = None;
-    {
-        let panel = &mut app.panels.models;
-        if panel.texture_name.is_empty() {
-            if let Some(first) = names.first() {
-                panel.texture_name = first.clone();
+fn show_catalog(app: &mut ViewerApp, ui: &mut egui::Ui) {
+    let Some(data) = app.data.as_deref() else { return };
+    let total_models = data.models.items.len();
+    let named_count = data.models.items.iter().filter(|m| m.display_name.is_some()).count();
+    let gltf_count = data.models.items.iter().filter(|m| m.has_gltf).count();
+    let total_bytes = data.models.total_bytes;
+
+    // Ordered category breakdown with item counts & total OBJ bytes per category
+    let mut cat_stats: Vec<(String, usize, u64)> = Vec::new();
+    for g in CATEGORY_ORDER {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for m in data.models.items.iter().filter(|m| m.category == *g) {
+            count += 1;
+            bytes += m.size;
+        }
+        if count > 0 {
+            cat_stats.push(((*g).to_string(), count, bytes));
+        }
+    }
+    for (cat_name, _) in data.models.categories() {
+        if !cat_stats.iter().any(|(c, _, _)| c == cat_name) {
+            let mut count = 0usize;
+            let mut bytes = 0u64;
+            for m in data.models.items.iter().filter(|m| &m.category == cat_name) {
+                count += 1;
+                bytes += m.size;
+            }
+            if count > 0 {
+                cat_stats.push((cat_name.clone(), count, bytes));
             }
         }
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("model_edit_mode")
-                .selected_text(panel.edit_mode.label())
-                .width(230.0)
-                .show_ui(ui, |ui| {
-                    for mode in [ModelEditMode::Positions, ModelEditMode::Indices, ModelEditMode::Texture] {
-                        if ui.selectable_label(panel.edit_mode == mode, mode.label()).clicked() {
-                            panel.edit_mode = mode;
+    }
+
+    let p = &mut app.panels.models;
+    let body_h = (ui.available_height() - 24.0).max(160.0);
+    let mut clicked: Option<usize> = None;
+    let mut open_vp: Option<usize> = None;
+    let mut toggle_sort: Option<SortKey> = None;
+
+    ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
+        egui::Frame::new()
+            .fill(theme::BG)
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                // Summary & category breakdown strip
+                asset_chrome::category_card_frame().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("Model Catalog").size(13.0).strong().color(theme::TEXT));
+                        asset_chrome::pill_badge(
+                            ui,
+                            &format!("{} total", human_count(total_models)),
+                            theme::ACCENT,
+                        );
+                        asset_chrome::pill_badge(
+                            ui,
+                            &format!("{} named", human_count(named_count)),
+                            Color32::from_rgb(108, 178, 245),
+                        );
+                        asset_chrome::pill_badge(
+                            ui,
+                            &format!("{} glTF", human_count(gltf_count)),
+                            Color32::from_rgb(94, 201, 138),
+                        );
+                        asset_chrome::pill_badge(ui, &human_size(total_bytes), theme::TEXT_DIM);
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(theme::faint_label(format!(
+                                "Showing {} / {}",
+                                human_count(p.list.len()),
+                                human_count(total_models)
+                            )));
+                        });
+                    });
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        if asset_chrome::category_chip(
+                            ui,
+                            &format!("All: {} · {}", human_count(total_models), human_size(total_bytes)),
+                            theme::ACCENT,
+                            p.category.is_none(),
+                        )
+                        .clicked()
+                        {
+                            p.category = None;
+                            p.dirty = true;
                         }
-                    }
-                });
-            if panel.edit_mode == ModelEditMode::Texture {
-                egui::ComboBox::from_id_salt("model_edit_texture")
-                    .selected_text(if panel.texture_name.is_empty() {
-                        "choose texture".to_string()
-                    } else {
-                        panel.texture_name.clone()
-                    })
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for name in &names {
-                            if ui.selectable_label(&panel.texture_name == name, name).clicked() {
-                                panel.texture_name = name.clone();
+                        for (cat, count, bytes) in &cat_stats {
+                            let active = p.category.as_deref() == Some(cat.as_str());
+                            let (_, col) = category_style(cat);
+                            let lbl = format!("{cat}: {} · {}", human_count(*count), human_size(*bytes));
+                            if asset_chrome::category_chip(ui, &lbl, col, active).clicked() {
+                                p.category = if active { None } else { Some(cat.clone()) };
+                                p.dirty = true;
                             }
                         }
                     });
-            }
-        });
-        let hint = match panel.edit_mode {
-            ModelEditMode::Positions => "edited .obj path (vertex order/count must not change)",
-            ModelEditMode::Indices => "edited .obj path (face count must not change)",
-            ModelEditMode::Texture => "edited .png path (keep the texture's dimensions)",
-        };
-        ui.add(
-            egui::TextEdit::singleline(&mut panel.tools.import_path)
-                .hint_text(hint)
-                .desired_width(f32::INFINITY),
-        );
-        ui.label(theme::faint_label(match panel.edit_mode {
-            ModelEditMode::Positions => "Export the model (glTF/OBJ…), move vertices in Blender/any editor, keep every vertex; bone-placed parts (faces, lamps) are converted back automatically.",
-            ModelEditMode::Indices => "Only triangle indices change; vertex buffers, materials and UVs stay untouched. Use this to retopologise within the existing index budget.",
-            ModelEditMode::Texture => "The PNG is re-encoded to the embedded texture's original PICA format (ETC1/ETC1A4/RGB565/…); ETC1 is lossy and mip levels above the base stay retail.",
-        }));
-        ui.horizontal(|ui| {
-            if ui.button("Export…").on_hover_text("Re-export the BCH to glTF + OBJ + textures").clicked() {
-                panel.tools.start_export(&root, "model", &asset);
-            }
-            let family = if panel.edit_mode == ModelEditMode::Texture { "model-texture" } else { "model" };
-            let mut extra: Vec<String> = Vec::new();
-            match panel.edit_mode {
-                ModelEditMode::Indices => extra.push("--indices".into()),
-                ModelEditMode::Texture => {
-                    extra.push("--texture".into());
-                    extra.push(panel.texture_name.clone());
-                }
-                ModelEditMode::Positions => {}
-            }
-            if ui.button("Replace + preview").clicked() {
-                panel.tools.start_replace(&root, family, &asset, extra.clone(), false);
-            }
-            if ui.button("Replace + save to mod").clicked() {
-                panel.tools.start_replace(&root, family, &asset, extra, true);
-            }
-        });
-        let fresh = panel.tools.show_status(ui, &root);
-        if fresh {
-            if let Some(path) = panel.tools.preview_path(&root) {
-                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("obj")) {
-                    panel.pending_preview = Some(path);
-                }
-            }
-            done = Some(match panel.tools.error.clone() {
-                Some(error) => format!("replace failed: {error}"),
-                None => panel.tools.message.clone(),
-            });
-        }
-    }
-    if let Some(message) = done {
-        app.status = message;
-    }
-}
-
-fn catalog(app: &mut ViewerApp, ui: &mut egui::Ui) {
-    if app.panels.models.catalog.is_none() {
-        let path = app.dirs.models.join("MODELS_CATALOG.md");
-        app.panels.models.catalog =
-            Some(read_text(&path).unwrap_or_else(|e| format!("catalog unavailable: {e}")));
-    }
-    let text = app.panels.models.catalog.clone().unwrap_or_default();
-    if app.panels.models.catalog_state.lines.is_empty() && !text.is_empty() {
-        app.panels.models.catalog_state.set(&text, crate::ui::Lang::Plain);
-    }
-    let state = std::mem::take(&mut app.panels.models.catalog_state);
-    crate::ui::text_view(ui, "models_catalog_view", &state, false);
-    app.panels.models.catalog_state = state;
-}
-
-
-
-
-
-/// Right-hand Inspector: what the selected model is made of, grouped like the Level Editor's.
-fn inspector(app: &mut ViewerApp, ui: &mut egui::Ui) {
-    ui.label(theme::heading("Inspector"));
-    ui.separator();
-    let Some(model) = app
-        .panels
-        .models
-        .selected
-        .and_then(|i| app.data().and_then(|d| d.models.items.get(i)))
-        .cloned()
-    else {
-        ui.label(theme::faint_label("Select a model in the list."));
-        return;
-    };
-    let rows = |ui: &mut egui::Ui, rows: &[(&str, String)]| {
-        egui::Grid::new(ui.next_auto_id()).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-            for (k, v) in rows {
-                ui.label(theme::faint_label(*k));
-                ui.label(v.as_str());
-                ui.end_row();
-            }
-        });
-    };
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        egui::CollapsingHeader::new(egui::RichText::new("Model").strong()).default_open(true).show(ui, |ui| {
-            rows(
-                ui,
-                &[
-                    ("name", model.name.clone()),
-                    ("title", model.display_name.clone().unwrap_or_else(|| "-".into())),
-                    ("category", model.category.clone()),
-                    ("size", human_size(model.size)),
-                    ("sidecars", model.sidecars()),
-                ],
-            );
-        });
-        if let Some(mesh) = app.panels.models.mesh.clone() {
-            egui::CollapsingHeader::new(egui::RichText::new("Geometry").strong()).default_open(true).show(ui, |ui| {
-                rows(
-                    ui,
-                    &[
-                        ("triangles", human_count(mesh.triangle_count)),
-                        ("vertices", human_count(mesh.vertex_count)),
-                        ("parts", mesh.parts.to_string()),
-                        ("materials", mesh.groups.len().to_string()),
-                    ],
-                );
-            });
-            egui::CollapsingHeader::new(egui::RichText::new(format!("Materials ({})", mesh.groups.len())).strong())
-                .default_open(true)
-                .show(ui, |ui| {
-                    for (i, g) in mesh.groups.iter().enumerate() {
-                        let title = if g.material.is_empty() { format!("material {i}") } else { g.material.clone() };
-                        egui::CollapsingHeader::new(title).id_salt(("model_material", i)).show(ui, |ui| {
-                            let tex = g
-                                .texture_path
-                                .as_ref()
-                                .and_then(|p| p.file_name())
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "none".into());
-                            rows(
-                                ui,
-                                &[
-                                    ("texture", tex),
-                                    ("blend", format!("{:?}", g.blend)),
-                                    ("alpha cutoff", format!("{:.2}", g.alpha_cutoff)),
-                                    ("hidden", g.hidden.to_string()),
-                                    ("triangles", human_count(g.index_count / 3)),
-                                ],
-                            );
-                        });
-                    }
                 });
-        }
-        egui::CollapsingHeader::new(egui::RichText::new("Actions").strong()).default_open(true).show(ui, |ui| {
-            if ui.button("Open in Blender").clicked() {
-                match open_in_blender(&model.obj) {
-                    Ok(()) => app.status = "opened model in Blender".into(),
-                    Err(e) => app.status = e,
-                }
-            }
-            if ui.button("Export glTF/OBJ\u{2026}").clicked() {
-                if let Some(asset) = bch_asset(&model) {
-                    let root = app.dirs.root.clone();
-                    app.panels.models.tools.start_export(&root, "model", &asset);
-                } else {
-                    app.status = "this model is not in the game_assets/packs tree".into();
-                }
-            }
-            ui.separator();
-            ui.label(egui::RichText::new("Import OBJ").strong());
-            let path_id = ui.make_persistent_id("model_import_path");
-            let draw_id = ui.make_persistent_id("model_import_draw");
-            let mut obj_path: String = ui.data_mut(|d| d.get_temp(path_id).unwrap_or_default());
-            let mut draw: i64 = ui.data_mut(|d| d.get_temp(draw_id).unwrap_or(0));
-            ui.add(egui::TextEdit::singleline(&mut obj_path).hint_text("path to an .obj").desired_width(f32::INFINITY));
-            ui.horizontal(|ui| {
-                ui.label("replace draw");
-                ui.add(egui::DragValue::new(&mut draw).range(0..=200));
-                if ui
-                    .button("Import")
-                    .on_hover_text("Replaces that draw's geometry with the OBJ (tools/model_import.py, docs/MODEL_IMPORT.md); writes build/exports/models/<name>_import.bch")
-                    .clicked()
-                {
-                    if let Some(bch) = source_bch(&app.dirs.root, &model.rel_dir, &model.name) {
-                        let out_dir = app.dirs.root.join("build/exports/models");
-                        let _ = std::fs::create_dir_all(&out_dir);
-                        let out = out_dir.join(format!("{}_import.bch", model.name));
-                        let result = std::process::Command::new("python")
-                            .args(["tools/model_import.py"])
-                            .arg(&bch)
-                            .arg(&obj_path)
-                            .args(["--draw", &draw.to_string(), "--out"])
-                            .arg(&out)
-                            .current_dir(&app.dirs.root)
-                            .output();
-                        app.status = match result {
-                            Ok(o) if o.status.success() => format!("Imported into {} (stage it with tools/new_map.py / patch_asset)", out.display()),
-                            Ok(o) => format!("Import failed: {}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("")),
-                            Err(e) => format!("Import failed: {e}"),
-                        };
-                    } else {
-                        app.status = "this model has no source BCH in game_data/packs".into();
+
+                ui.add_space(8.0);
+
+                let sort = p.sort;
+                let sort_desc = p.sort_desc;
+                let selected = p.selected;
+                let list = &p.list;
+                let mut nav_row = p.catalog_nav_row.take();
+                if !p.show_left_dock {
+                    if let Some((item, r)) = crate::ui::list_nav(ui.ctx(), list, selected.as_ref()) {
+                        clicked = Some(item);
+                        nav_row = Some(r);
                     }
                 }
+
+                use crate::ui::TableNav;
+                use egui_extras::{Column, TableBuilder};
+                TableBuilder::new(ui)
+                    .id_salt("models_catalog_table")
+                    .nav_scroll(nav_row)
+                    .striped(true)
+                    .sense(egui::Sense::click())
+                    .auto_shrink([false, false])
+                    .column(Column::initial(118.0).at_least(90.0))
+                    .column(Column::initial(200.0).at_least(120.0))
+                    .column(Column::initial(150.0).at_least(100.0))
+                    .column(Column::exact(84.0))
+                    .column(Column::exact(118.0))
+                    .column(Column::remainder().at_least(140.0))
+                    .header(24.0, |mut header| {
+                        let headers = [
+                            ("Category", Some(SortKey::Category)),
+                            ("Name", Some(SortKey::Name)),
+                            ("Model ID", Some(SortKey::Name)),
+                            ("OBJ Size", Some(SortKey::Size)),
+                            ("Sidecars", None),
+                            ("Directory", None),
+                        ];
+                        for (title, key) in headers {
+                            header.col(|ui| {
+                                if let Some(k) = key {
+                                    let arrow = if sort == k {
+                                        if sort_desc { " v" } else { " ^" }
+                                    } else {
+                                        ""
+                                    };
+                                    let lbl = egui::RichText::new(format!("{title}{arrow}"))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(if sort == k { theme::ACCENT } else { theme::TEXT_DIM });
+                                    if ui.add(egui::Button::new(lbl).frame(false)).clicked() {
+                                        toggle_sort = Some(k);
+                                    }
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(title)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(theme::TEXT_DIM),
+                                    );
+                                }
+                            });
+                        }
+                    })
+                    .body(|body| {
+                        body.rows(24.0, list.len(), |mut row| {
+                            let idx = list[row.index()];
+                            let Some(m) = data.models.items.get(idx) else { return };
+                            row.set_selected(selected == Some(idx));
+
+                            row.col(|ui| {
+                                let (_, col) = category_style(&m.category);
+                                asset_chrome::pill_badge(ui, &m.category, col);
+                            });
+                            row.col(|ui| {
+                                if let Some(title) = &m.display_name {
+                                    ui.add(egui::Label::new(egui::RichText::new(title).size(12.0).color(theme::TEXT)).truncate());
+                                } else {
+                                    ui.label(theme::faint_label("-"));
+                                }
+                            });
+                            row.col(|ui| {
+                                ui.add(egui::Label::new(theme::mono(&m.name)).truncate());
+                            });
+                            row.col(|ui| {
+                                ui.label(theme::dim_label(human_size(m.size)));
+                            });
+                            row.col(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if m.has_mtl {
+                                        asset_chrome::pill_badge(ui, "mtl", theme::TEXT_DIM);
+                                    }
+                                    if m.has_gltf {
+                                        asset_chrome::pill_badge(ui, "glTF", Color32::from_rgb(94, 201, 138));
+                                    }
+                                    if m.has_bin {
+                                        asset_chrome::pill_badge(ui, "bin", theme::INFO);
+                                    }
+                                    if !m.has_mtl && !m.has_gltf && !m.has_bin {
+                                        ui.label(theme::faint_label("-"));
+                                    }
+                                });
+                            });
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&m.rel_dir)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(theme::TEXT_FAINT),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+
+                            let resp = row.response();
+                            if resp.double_clicked() {
+                                open_vp = Some(idx);
+                            } else if resp.clicked() {
+                                clicked = Some(idx);
+                            }
+                        });
+                    });
             });
-            ui.data_mut(|d| {
-                d.insert_temp(path_id, obj_path);
-                d.insert_temp(draw_id, draw);
-            });
-            ui.label(theme::faint_label("New shapes keep the draw's material; textures and materials cannot be changed yet (CL3)."));
-        });
     });
+
+    if let Some(k) = toggle_sort {
+        if p.sort == k {
+            p.sort_desc = !p.sort_desc;
+        } else {
+            p.sort = k;
+            p.sort_desc = false;
+        }
+        p.dirty = true;
+    }
+
+    if let Some(idx) = open_vp.or(clicked) {
+        if let Some(m) = data.models.items.get(idx) {
+            let path = m.obj.clone();
+            p.stats = format!("Loading {}…", m.name);
+            p.start_load(&app.pool, idx, &path);
+        }
+        if open_vp.is_some() {
+            p.tab = Tab::Viewport;
+        }
+    }
+
+    asset_chrome::bottom_hint_bar(
+        ui,
+        "Click row to inspect  ·  Double-click row to open in 3D Viewport  ·  Click column headers to sort",
+    );
 }

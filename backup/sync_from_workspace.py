@@ -88,7 +88,7 @@ INCLUDE = [
 # Excluded inside the allowlisted trees (fnmatch on the workspace-relative posix path).
 EXCLUDE_GLOBS = [
     "*/__pycache__/*", "*.pyc",
-    "viewer_rs/target/*", "*/bin/*", "*/obj/*",
+    "viewer_rs/target/*", "viewer_rs/target_*/*", "*/bin/*", "*/obj/*",
     "orchestration/naming/refine/dossiers/*",   # contain decompiled code excerpts; regenerable
     "orchestration/naming/refine/tmp/*",
     "orchestration/naming/refine/scores.jsonl",  # regenerable
@@ -97,6 +97,12 @@ EXCLUDE_GLOBS = [
     "third_party/SPICA/*.dll", "third_party/SPICA/*.zip",  # upstream binaries, not needed
     "*.log",
 ]
+
+# machine-local exclusions (backup/private.local.json "exclude_globs", git-ignored)
+try:
+    EXCLUDE_GLOBS += json.loads((REPO / "backup" / "private.local.json").read_text(encoding="utf-8")).get("exclude_globs", [])
+except (OSError, ValueError):
+    pass
 
 # --- hard guards (abort the run) ---------------------------------------------------
 FORBIDDEN_EXT = {
@@ -138,7 +144,7 @@ def collect() -> dict[str, Path]:
             continue
         for dirpath, dirnames, filenames in os.walk(src):
             d = Path(dirpath)
-            dirnames[:] = [n for n in dirnames if n not in ("__pycache__", "target", ".git")]
+            dirnames[:] = [n for n in dirnames if n not in ("__pycache__", "target", ".git") and not n.startswith("target_")]
             for name in filenames:
                 p = d / name
                 r = rel(p, WORKSPACE)

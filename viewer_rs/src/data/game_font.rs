@@ -6,6 +6,25 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{Pos2, Rect};
 
+use crate::data::layout_scene::AutofitMode;
+
+/// Character bitmap for narrow glyph substitution (`0xE200..0xE5FF`),
+/// lifted directly from EN patch cave `EN_autofit_007249E4`.
+const NARROW_BITMAP: [u32; 8] = [
+    0x0000_0000,
+    0xFFFF_FFFE,
+    0xFFFF_FFFF,
+    0x7FFF_FFFF,
+    0x0000_0000,
+    0x8000_0002,
+    0x9F5E_FFF7,
+    0x1F5E_FFF7,
+];
+
+fn has_narrow_glyph(cp: u32) -> bool {
+    cp < 256 && ((NARROW_BITMAP[(cp >> 5) as usize] >> (cp & 31)) & 1) != 0
+}
+
 #[derive(Clone, Debug)]
 pub struct Glyph {
     pub index: u32,
@@ -83,11 +102,6 @@ impl GameFont {
         self.glyphs.get(&(ch as u32))
     }
 
-    /// Advance of one character in font pixels.
-    pub fn advance(&self, ch: char) -> f32 {
-        self.glyph(ch).unwrap_or(&self.default).char_w
-    }
-
     /// Glyphs of one line, starting at x = 0 (font pixels, `char_space` in font pixels).
     pub fn place_line(&self, line: &str, char_space: f32) -> (Vec<Placed>, f32) {
         let mut x = 0.0;
@@ -118,6 +132,237 @@ impl GameFont {
         }
         (out, (x - char_space).max(0.0))
     }
+
+    /// Computes unallocated line advance width in font pixels.
+    fn measure_line_width(&self, line: &str, char_space: f32) -> f32 {
+        let mut x = 0.0;
+        let mut count = 0usize;
+        for ch in line.chars() {
+            let cw = self.glyph(ch).map(|g| g.char_w).unwrap_or(self.default.char_w);
+            x += cw + char_space;
+            count += 1;
+        }
+        if count == 0 {
+            0.0
+        } else {
+            (x - char_space).max(0.0)
+        }
+    }
+
+    /// Remaps eligible Latin-1 characters into narrow glyph plane `0xE100 + (level << 8) + cp`
+    /// matching `EN_autofit_00724F98` (`level` 0..=4).
+    pub fn remap_narrow(&self, text: &str, level: u8) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\u{0004}' {
+                let _ = chars.next();
+                continue;
+            }
+            let mut cp = ch as u32;
+            if (0xE200..0xE600).contains(&cp) {
+                cp &= 0xFF;
+            }
+            if level > 0 && has_narrow_glyph(cp) {
+                let mapped_cp = 0xE100 + ((level as u32) << 8) + cp;
+                if let Some(mapped_ch) = char::from_u32(mapped_cp) {
+                    if self.glyph(mapped_ch).is_some() {
+                        out.push(mapped_ch);
+                        continue;
+                    }
+                }
+            }
+            if let Some(norm) = char::from_u32(cp) {
+                out.push(norm);
+            }
+        }
+        out
+    }
+
+    /// Wraps `text` at ASCII space boundaries whenever adding a word would exceed `max_w`
+    /// in layout units (`sx = size_x / font.width`, `char_space` in layout units).
+    pub fn word_wrap_lines(&self, text: &str, sx: f32, char_space_px: f32, max_w: f32) -> Vec<String> {
+        if max_w <= 0.0 || sx <= 0.0 {
+            return text.split('\n').map(str::to_string).collect();
+        }
+        let cs_font = char_space_px / sx;
+        let mut out = Vec::new();
+        for raw_line in text.split('\n') {
+            if raw_line.is_empty() {
+                out.push(String::new());
+                continue;
+            }
+            let mut cur = String::new();
+            for word in raw_line.split(' ') {
+                if cur.is_empty() {
+                    cur.push_str(word);
+                    continue;
+                }
+                let mut cand = String::with_capacity(cur.len() + 1 + word.len());
+                cand.push_str(&cur);
+                cand.push(' ');
+                cand.push_str(word);
+                if self.measure_line_width(&cand, cs_font) * sx <= max_w {
+                    cur = cand;
+                } else {
+                    out.push(cur);
+                    cur = word.to_string();
+                }
+            }
+            out.push(cur);
+        }
+        if out.is_empty() {
+            out.push(String::new());
+        }
+        out
+    }
+
+    /// Applies EN patch runtime autofit (`fit`/`fim`/`fl1..4`) and word wrapping in layout units.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_layout_text(
+        &self,
+        text: &str,
+        mode: AutofitMode,
+        pane_w: f32,
+        pane_h: f32,
+        size_x: f32,
+        size_y: f32,
+        char_space: f32,
+        line_space: f32,
+        en_autofit: bool,
+    ) -> FittedText {
+        let sx_base = size_x / self.width.max(1.0);
+        let sy_base = size_y / self.height.max(1.0);
+        let line_h_base = self.line_feed * sy_base + line_space;
+        let allow_wrap = en_autofit && pane_w > 0.0 && pane_h >= 1.8 * line_h_base.max(1.0);
+
+        let place_lines_vec = |strs: &[String], sx: f32, sy: f32, cs: f32, ls: f32, level: u8, scale_x: f32, scale_y: f32| -> FittedText {
+            let cs_font = if sx > 0.0 { cs / sx } else { 0.0 };
+            let lines: Vec<(Vec<Placed>, f32)> = strs.iter().map(|l| self.place_line(l, cs_font)).collect();
+            let block_w = lines.iter().map(|l| l.1 * sx).fold(0.0, f32::max);
+            let line_h = self.line_feed * sy + ls;
+            let n = lines.len().max(1) as f32;
+            let block_h = (line_h * n - ls).max(0.0);
+            FittedText {
+                lines,
+                sx,
+                sy,
+                line_h,
+                block_w,
+                block_h,
+                narrow_level: level,
+                scale_x,
+                scale_y,
+            }
+        };
+
+        if !en_autofit {
+            let raw: Vec<String> = text.split('\n').map(str::to_string).collect();
+            return place_lines_vec(&raw, sx_base, sy_base, char_space, line_space, 0, 1.0, 1.0);
+        }
+
+        match mode {
+            AutofitMode::None => {
+                let raw = if allow_wrap {
+                    self.word_wrap_lines(text, sx_base, char_space, pane_w)
+                } else {
+                    text.split('\n').map(str::to_string).collect()
+                };
+                place_lines_vec(&raw, sx_base, sy_base, char_space, line_space, 0, 1.0, 1.0)
+            }
+            AutofitMode::FixedLevel(lvl) => {
+                let remapped = self.remap_narrow(text, lvl.min(4));
+                let lines = if allow_wrap {
+                    self.word_wrap_lines(&remapped, sx_base, char_space, pane_w)
+                } else {
+                    remapped.split('\n').map(str::to_string).collect()
+                };
+                place_lines_vec(&lines, sx_base, sy_base, char_space, line_space, lvl.min(4), 1.0, 1.0)
+            }
+            AutofitMode::SingleLine => {
+                let target_w = pane_w * 0.98;
+                let mut chosen_lines = Vec::new();
+                let mut chosen_lvl = 0u8;
+                let mut max_w = 0.0f32;
+                for lvl in 0..=4u8 {
+                    let remapped = self.remap_narrow(text, lvl);
+                    let raw: Vec<String> = remapped.split('\n').map(str::to_string).collect();
+                    let cs_font = if sx_base > 0.0 { char_space / sx_base } else { 0.0 };
+                    let w = raw.iter().map(|l| self.measure_line_width(l, cs_font) * sx_base).fold(0.0, f32::max);
+                    chosen_lines = raw;
+                    chosen_lvl = lvl;
+                    max_w = w;
+                    if pane_w <= 0.0 || w <= target_w {
+                        return place_lines_vec(&chosen_lines, sx_base, sy_base, char_space, line_space, chosen_lvl, 1.0, 1.0);
+                    }
+                }
+                let scale_x = if max_w > 0.0 { (target_w / max_w).clamp(0.55, 1.0) } else { 1.0 };
+                place_lines_vec(
+                    &chosen_lines,
+                    sx_base * scale_x,
+                    sy_base,
+                    char_space * scale_x,
+                    line_space,
+                    chosen_lvl,
+                    scale_x,
+                    1.0,
+                )
+            }
+            AutofitMode::MultiLine => {
+                for lvl in 0..=4u8 {
+                    let remapped = self.remap_narrow(text, lvl);
+                    let wrapped = self.word_wrap_lines(&remapped, sx_base, char_space, pane_w);
+                    let cand = place_lines_vec(&wrapped, sx_base, sy_base, char_space, line_space, lvl, 1.0, 1.0);
+                    if pane_w <= 0.0 || pane_h <= 0.0 || (cand.block_h <= pane_h && cand.block_w <= pane_w) {
+                        return cand;
+                    }
+                }
+                let remapped = self.remap_narrow(text, 4);
+                let mut scale = 1.0f32;
+                let mut best = place_lines_vec(
+                    &self.word_wrap_lines(&remapped, sx_base, char_space, pane_w),
+                    sx_base,
+                    sy_base,
+                    char_space,
+                    line_space,
+                    4,
+                    1.0,
+                    1.0,
+                );
+                for _ in 0..8 {
+                    scale = (scale * 0.92).max(0.55);
+                    let sx = sx_base * scale;
+                    let sy = sy_base * scale;
+                    let cs = char_space * scale;
+                    let ls = line_space * scale;
+                    let wrapped = self.word_wrap_lines(&remapped, sx, cs, pane_w);
+                    best = place_lines_vec(&wrapped, sx, sy, cs, ls, 4, scale, scale);
+                    if best.block_h <= pane_h && best.block_w <= pane_w {
+                        break;
+                    }
+                    if (scale - 0.55).abs() < 1e-4 {
+                        break;
+                    }
+                }
+                best
+            }
+        }
+    }
+}
+
+pub struct FittedText {
+    pub lines: Vec<(Vec<Placed>, f32)>,
+    pub sx: f32,
+    pub sy: f32,
+    pub line_h: f32,
+    pub block_w: f32,
+    pub block_h: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub narrow_level: u8,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub scale_x: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub scale_y: f32,
 }
 
 #[cfg(test)]
@@ -134,5 +379,43 @@ mod tests {
         assert_eq!(glyphs.len(), 7);
         assert!(width > 50.0 && width < 90.0, "seven ~10px glyphs, got {width}");
         assert!(glyphs.iter().all(|g| g.uv.max.x <= 1.0 && g.uv.max.y <= 1.0));
+    }
+
+    #[test]
+    fn en_autofit_narrows_battle_bind_and_swap_labels() {
+        let root = crate::utils::Dirs::detect().root;
+        let Some(font) = GameFont::load(&root, "2D9.bffnt") else { return };
+
+        let flee = font.fit_layout_text("Can't flee", AutofitMode::SingleLine, 64.0, 16.0, 11.0, 11.0, 0.0, 0.0, true);
+        assert_eq!(flee.narrow_level, 2);
+        assert!(flee.block_w <= 64.0 * 0.98 + 1e-4);
+        assert_eq!(flee.scale_x, 1.0);
+
+        let armour = font.fit_layout_text("No Armour", AutofitMode::SingleLine, 59.0, 16.0, 11.0, 11.0, 0.0, 0.0, true);
+        assert_eq!(armour.narrow_level, 3);
+        assert!(armour.block_w <= 59.0 * 0.98 + 1e-4);
+
+        let bashful = font.fit_layout_text("Bashful", AutofitMode::SingleLine, 54.0, 16.0, 11.0, 11.0, 0.0, 0.0, true);
+        assert_eq!(bashful.narrow_level, 1);
+        assert!(bashful.block_w <= 54.0 * 0.98 + 1e-4);
+
+        let swap_all = font.fit_layout_text("Swap All", AutofitMode::SingleLine, 45.0, 16.0, 11.0, 11.0, 0.0, 0.0, true);
+        assert_eq!(swap_all.narrow_level, 3);
+        assert!(swap_all.block_w <= 45.0 * 0.98 + 1e-4);
+
+        let long_lbl = font.fit_layout_text(
+            "Extraordinarily Long Spell Name",
+            AutofitMode::SingleLine,
+            60.0,
+            16.0,
+            11.0,
+            11.0,
+            0.0,
+            0.0,
+            true,
+        );
+        assert_eq!(long_lbl.narrow_level, 4);
+        assert!(long_lbl.scale_x >= 0.55 && long_lbl.scale_x < 1.0, "got scale_x={}", long_lbl.scale_x);
+        assert_eq!(long_lbl.scale_y, 1.0);
     }
 }

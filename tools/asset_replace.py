@@ -90,6 +90,21 @@ def _arc_file_for(member_rel: Path) -> tuple[Path, str]:
     raise FamilyError(f"no SARC archive found for {member_rel.as_posix()}")
 
 
+def _with_new_rows(retail: bytes, pack_rel: str, member: str, mod: Path) -> bytes:
+    """``retail`` plus the rows that tools/table_extend.py added to the mod's copy of this table (rows past the retail
+    count). The edits are then applied on top, so a row reset to retail is retail again."""
+    from tools import table_extend
+
+    pack_file = Path(mod) / "romfs" / pack_rel
+    if not pack_file.is_file():
+        return retail
+    grown = table_extend._member(Path(mod), pack_rel, member)
+    n_ret = struct.unpack_from("<I", retail, 0x20)[0]
+    if struct.unpack_from("<I", grown, 0x20)[0] <= n_ret:
+        return retail
+    return grown[:0x2C] + retail[0x2C:0x2C + n_ret * 8] + grown[0x2C + n_ret * 8:]
+
+
 def _arc_for_member(member_rel: Path) -> tuple[str, str, str]:
     """Find the SARC and PACK that hold an extracted member.
 
@@ -685,29 +700,44 @@ def replace_map(map_id: str, project: Path, stage: bool, preview: bool, mod: Pat
     moves = [m for m in (doc.get("collision") or []) if m.get("drop") or any(abs(float(v)) > 1e-6 for v in m.get("delta", []))]
     boxes = doc.get("collision_boxes") or []
     if moves or boxes:
+        # Two files (docs/COLLISION.md): <bg>_chit.rcb = the hero's walls and floor, <bg>_yhit.rcb = the walls roaming monster
+        # symbols collide with. A move / drop names its file ("file", default chit for projects saved before the editor knew
+        # yhit); a box lists the files it goes into ("files", default chit only for the same reason; the editor writes both).
         from tools import rcb_tool
 
         bg = rcb_tool.bg_name(map_id)
-        src = PROJECT_ROOT / "game_data" / "packs" / "3d" / "bg" / bg / f"{bg}_chit.rcb"
-        _require(src, "collision file")
-        blob = bytearray(src.read_bytes())
-        for m in moves:
-            if m.get("delta") and any(abs(float(v)) > 1e-6 for v in m["delta"]):
-                rcb_tool.translate_shape(blob, int(m["shape"]), *[float(v) for v in m["delta"]])
-        for m in moves:
-            if m.get("drop"):
-                rcb_tool.drop_shape(blob, int(m["shape"]))
-        blob = bytearray(blob)
-        for box in boxes:
-            blob = bytearray(rcb_tool.add_box(bytes(blob), tuple(float(v) for v in box["lo"]), tuple(float(v) for v in box["hi"])))
-        coll_out = ASSETS / "maps" / map_id / f"{bg}_chit.patched.rcb"
-        coll_out.write_bytes(bytes(blob))
-        result["collision"] = {"shapes_moved": len(moves), "boxes_added": len(boxes), "file": str(coll_out.relative_to(PROJECT_ROOT))}
-        if stage:
-            from tools.export_mod import stage_member
+        result["collision"] = {"shapes_moved": len(moves), "boxes_added": len(boxes)}
+        for kind in ("chit", "yhit"):
+            mine = [m for m in moves if m.get("file", "chit") == kind]
+            my_boxes = [b for b in boxes if kind in (b.get("files") or ["chit"])]
+            if not mine and not my_boxes:
+                continue
+            src = PROJECT_ROOT / "game_data" / "packs" / "3d" / "bg" / bg / f"{bg}_{kind}.rcb"
+            _require(src, "collision file")
+            # a collision generated from a model (tools/collision_gen.py) replaces the retail one as the base of edits
+            from tools.collision_gen import base_rcb
 
-            result["collision"]["staged"] = stage_member(f"3d/bg/{bg}.pack", f"{bg}_chit.rcb", coll_out, mod)
-        warnings.append(f"{len(moves)} collision shape edit(s) (moved / deleted) in {bg}_chit.rcb (proven in the emulator: docs/COLLISION.md)")
+            blob = bytearray(base_rcb(bg, kind))
+            for m in mine:
+                if m.get("delta") and any(abs(float(v)) > 1e-6 for v in m["delta"]):
+                    rcb_tool.translate_shape(blob, int(m["shape"]), *[float(v) for v in m["delta"]])
+            for m in mine:
+                if m.get("drop"):
+                    rcb_tool.drop_shape(blob, int(m["shape"]))
+            for box in my_boxes:
+                blob = bytearray(rcb_tool.add_box(bytes(blob), tuple(float(v) for v in box["lo"]), tuple(float(v) for v in box["hi"])))
+            coll_out = ASSETS / "maps" / map_id / f"{bg}_{kind}.patched.rcb"
+            coll_out.write_bytes(bytes(blob))
+            if kind == "chit":
+                result["collision"]["file"] = str(coll_out.relative_to(PROJECT_ROOT))
+            result["collision"][f"{kind}_file"] = str(coll_out.relative_to(PROJECT_ROOT))
+            if stage:
+                from tools.export_mod import stage_member
+
+                result["collision"][f"staged_{kind}" if kind == "yhit" else "staged"] = stage_member(
+                    f"3d/bg/{bg}.pack", f"{bg}_{kind}.rcb", coll_out, mod)
+            who = "hero" if kind == "chit" else "monster symbols"
+            warnings.append(f"{len(mine)} shape edit(s) and {len(my_boxes)} box(es) in {bg}_{kind}.rcb ({who}; proven in the emulator: docs/COLLISION.md)")
     if stage:
         from tools.patch_game import rebuild_pack
 
@@ -799,6 +829,81 @@ def replace_map(map_id: str, project: Path, stage: bool, preview: bool, mod: Pat
             from tools.export_mod import stage_member
 
             result["tiles2d"]["staged"] = stage_member(f"2d/bg/{bg2d}.pack", f"{bg2d}.chp", out_chp, mod)
+    loot_path = PROJECT_ROOT / "editor_projects" / "loot_tables.json"
+    if loot_path.is_file():
+        loot_doc = json.loads(loot_path.read_text(encoding="utf-8"))
+        fixed_edits = loot_doc.get("fixed_drop_param") or {}
+        glitter_edits = loot_doc.get("glitter_drop_param") or {}
+        loot_result: dict = {}
+        if fixed_edits:
+            src_fixed = GAME_DATA / "packs" / "fieldcmn" / "fixed_drop_param.bxon"
+            _require(src_fixed, "fixed_drop_param.bxon")
+            blob = bytearray(_with_new_rows(src_fixed.read_bytes(), "fieldcmn.pack", "fixed_drop_param.bxon", mod))
+            row_count = struct.unpack_from("<I", blob, 0x20)[0]
+            for row_key, entry in fixed_edits.items():
+                row_idx = int(row_key)
+                if not 0 <= row_idx < row_count:
+                    raise FamilyError(f"fixed_drop_param row {row_idx} out of range (0..{row_count - 1})")
+                item_id = int(entry.get("item", 0xFFFF)) & 0xFFFF
+                count = int(entry.get("count", 1)) & 0xFFFF
+                gold = int(entry.get("gold", 0)) & 0xFFFF
+                coins = int(entry.get("coins", 0)) & 0xFFFF
+                struct.pack_into("<HHHH", blob, 0x2C + row_idx * 8, item_id, count, gold, coins)
+            out_fixed = ASSETS / "tables" / "fieldcmn" / "fixed_drop_param.patched.bxon"
+            out_fixed.parent.mkdir(parents=True, exist_ok=True)
+            out_fixed.write_bytes(bytes(blob))
+            loot_result["fixed_drop_param"] = {"rows": len(fixed_edits), "file": str(out_fixed.relative_to(PROJECT_ROOT))}
+            if stage:
+                from tools.export_mod import stage_member
+
+                loot_result["fixed_drop_param"]["staged"] = stage_member("fieldcmn.pack", "fixed_drop_param.bxon", out_fixed, mod)
+            warnings.append(f"{len(fixed_edits)} custom loot row(s) written to fieldcmn/fixed_drop_param.bxon (applies to both 3D and 2D)")
+        if glitter_edits:
+            src_glitter = GAME_DATA / "packs" / "fieldcmn" / "glitter_drop_param.bxon"
+            _require(src_glitter, "glitter_drop_param.bxon")
+            blob = bytearray(src_glitter.read_bytes())
+            row_count = struct.unpack_from("<I", blob, 0x20)[0]
+            for row_key, entry in glitter_edits.items():
+                row_idx = int(row_key)
+                if not 0 <= row_idx < row_count:
+                    raise FamilyError(f"glitter_drop_param row {row_idx} out of range (0..{row_count - 1})")
+                item_id = int(entry.get("item", 0xFFFF)) & 0xFFFF
+                struct.pack_into("<H", blob, 0x2C + row_idx * 4, item_id)
+            out_glitter = ASSETS / "tables" / "fieldcmn" / "glitter_drop_param.patched.bxon"
+            out_glitter.parent.mkdir(parents=True, exist_ok=True)
+            out_glitter.write_bytes(bytes(blob))
+            loot_result["glitter_drop_param"] = {"rows": len(glitter_edits), "file": str(out_glitter.relative_to(PROJECT_ROOT))}
+            if stage:
+                from tools.export_mod import stage_member
+
+                loot_result["glitter_drop_param"]["staged"] = stage_member("fieldcmn.pack", "glitter_drop_param.bxon", out_glitter, mod)
+            warnings.append(f"{len(glitter_edits)} custom sparkly spot row(s) written to fieldcmn/glitter_drop_param.bxon (applies to both 3D and 2D)")
+        if loot_result:
+            result["loot_tables"] = loot_result
+    enc_path = PROJECT_ROOT / "editor_projects" / "encounter_tables.json"
+    if enc_path.is_file():
+        # monster groups edited in the Level Editor's Encounters section (tools/encounters.py, docs/ENCOUNTERS.md)
+        from tools import encounters
+
+        enc_doc = json.loads(enc_path.read_text(encoding="utf-8"))
+        if enc_doc.get("rows"):
+            # build on a Tables-panel save of the same table so both kinds of edit survive
+            tables_edit = PROJECT_ROOT / "build" / "table_edits" / "gamecmn" / "encount_table.bxon"
+            src_enc = tables_edit if tables_edit.is_file() else GAME_DATA / "packs" / "gamecmn" / "encount_table.bxon"
+            _require(src_enc, "encount_table.bxon")
+            try:
+                patched_enc = encounters.apply_overrides(src_enc.read_bytes(), enc_doc)
+            except ValueError as exc:
+                raise FamilyError(f"encounter group change refused: {exc}") from exc
+            out_enc = ASSETS / "tables" / "gamecmn" / "encount_table.patched.bxon"
+            out_enc.parent.mkdir(parents=True, exist_ok=True)
+            out_enc.write_bytes(patched_enc)
+            result["encounter_tables"] = {"groups": len(enc_doc["rows"]), "file": str(out_enc.relative_to(PROJECT_ROOT))}
+            if stage:
+                from tools.export_mod import stage_member
+
+                result["encounter_tables"]["staged"] = stage_member("gamecmn.pack", "encount_table.bxon", out_enc, mod)
+            warnings.append(f"{len(enc_doc['rows'])} monster group(s) written to gamecmn/encount_table.bxon (every level that uses a group changes; not emulator-tested)")
     if preview:
         preview_json = EDIT_DIR / "maps" / f"{map_id}.preview.json"
         preview_json.parent.mkdir(parents=True, exist_ok=True)

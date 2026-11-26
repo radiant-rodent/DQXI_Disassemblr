@@ -20,8 +20,6 @@ use crate::theme;
 use crate::ui::panels;
 use crate::utils::{human_count, Dirs, ImageCache, Pool};
 
-pub const VERSION: &str = "2.0.0-rust";
-
 // ---------------------------------------------------------------------------
 // data bundle
 // ---------------------------------------------------------------------------
@@ -46,7 +44,6 @@ pub enum BootMsg {
     Tables(TableIndex),
     Audio(AudioIndex),
     Areas(AreaIndex),
-    Failed(String),
 }
 
 /// Indexes built in the background: the six asset families plus map areas.
@@ -77,7 +74,7 @@ impl Data {
         std::thread::Builder::new()
             .name("dqxi-boot".into())
             .spawn(move || {
-                let (textures, models, layouts, scripts, audio) = std::thread::scope(|s| {
+                let (textures, models, scripts, audio) = std::thread::scope(|s| {
                     let textures = s.spawn(|| {
                         let mut index = TextureIndex::default();
                         index.ensure(&dirs);
@@ -90,11 +87,10 @@ impl Data {
                         let _ = tx.send(BootMsg::Models(index.clone()));
                         index
                     });
-                    let layouts = s.spawn(|| {
+                    s.spawn(|| {
                         let mut index = LayoutIndex::default();
                         index.ensure(&dirs);
-                        let _ = tx.send(BootMsg::Layouts(index.clone()));
-                        index
+                        let _ = tx.send(BootMsg::Layouts(index));
                     });
                     let scripts = s.spawn(|| {
                         let mut index = ScriptIndex::default();
@@ -116,14 +112,13 @@ impl Data {
                     (
                         textures.join().unwrap_or_default(),
                         models.join().unwrap_or_default(),
-                        layouts.join().unwrap_or_default(),
                         scripts.join().unwrap_or_default(),
                         audio.join().unwrap_or_default(),
                     )
                 });
                 let mut dialogues = DialogueDb::new(dirs.dialogue_db.clone());
                 let mut areas = AreaIndex::default();
-                areas.ensure(&dirs, &textures, &scripts, &audio, &layouts, &models, &mut dialogues);
+                areas.ensure(&dirs, &textures, &scripts, &audio, &models, &mut dialogues);
                 let _ = tx.send(BootMsg::Areas(areas));
             })
             .expect("boot thread");
@@ -159,6 +154,8 @@ pub enum Section {
     Models,
     Layouts,
     Scripts,
+    Items,
+    Monsters,
     Tables,
     Audio,
     Code,
@@ -168,13 +165,15 @@ pub enum Section {
     Playtest,
 }
 
-pub const SECTIONS: [Section; 13] = [
+pub const SECTIONS: [Section; 15] = [
     Section::Overview,
     Section::Search,
     Section::Textures,
     Section::Models,
     Section::Layouts,
     Section::Scripts,
+    Section::Items,
+    Section::Monsters,
     Section::Tables,
     Section::Audio,
     Section::Code,
@@ -212,7 +211,7 @@ impl Workspace {
             Workspace::Home => &[Section::Overview, Section::Search],
             Workspace::World => &[Section::Editor],
             Workspace::Assets => &[Section::Models, Section::Textures, Section::Layouts, Section::Audio],
-            Workspace::Data => &[Section::Tables, Section::Dialogues, Section::Scripts, Section::Code],
+            Workspace::Data => &[Section::Items, Section::Monsters, Section::Tables, Section::Dialogues, Section::Scripts, Section::Code],
             Workspace::Play => &[Section::Playtest],
         }
     }
@@ -235,6 +234,8 @@ impl Section {
             Section::Models => "Models",
             Section::Layouts => "Layouts",
             Section::Scripts => "Scripts",
+            Section::Items => "Items",
+            Section::Monsters => "Monsters",
             Section::Tables => "Tables",
             Section::Audio => "Audio",
             Section::Code => "Code",
@@ -288,6 +289,18 @@ impl Section {
                 for y in [-2.5, 0.5, 3.5] {
                     painter.add(line(&[(-3.0, y), (3.0, y)]));
                 }
+            }
+            Section::Items => {
+                // potion flask / pouch
+                painter.add(line(&[(-2.0, -6.0), (2.0, -6.0)]));
+                painter.add(line(&[(-1.5, -6.0), (-1.5, -2.5), (-5.5, 2.0), (-4.5, 6.0), (4.5, 6.0), (5.5, 2.0), (1.5, -2.5), (1.5, -6.0)]));
+                painter.add(line(&[(-3.5, 2.5), (3.5, 2.5)]));
+            }
+            Section::Monsters => {
+                // slime silhouette with two eyes
+                painter.add(line(&[(0.0, -6.5), (2.5, -2.5), (6.0, 1.5), (5.0, 5.5), (-5.0, 5.5), (-6.0, 1.5), (-2.5, -2.5), (0.0, -6.5)]));
+                painter.circle_filled(pos2(c.x - 2.0, c.y + 1.5), 1.1, color);
+                painter.circle_filled(pos2(c.x + 2.0, c.y + 1.5), 1.1, color);
             }
             Section::Tables => {
                 painter.rect_stroke(r(-6.5, -5.5, 6.5, 5.5), 1.0, stroke, StrokeKind::Inside);
@@ -400,6 +413,8 @@ impl ViewerApp {
             "models" => Section::Models,
             "layouts" => Section::Layouts,
             "scripts" => Section::Scripts,
+            "items" => Section::Items,
+            "monsters" => Section::Monsters,
             "tables" => Section::Tables,
             "audio" => Section::Audio,
             "code" => Section::Code,
@@ -422,7 +437,8 @@ impl ViewerApp {
                 Section::Code => panels.code.request(&start_query),
                 Section::Dialogues => panels.dialogues.request(&start_query, None),
                 Section::Maps => panels.maps.request(&start_query),
-                Section::Editor => {}
+                Section::Monsters => panels.monsters.request(&start_query),
+                Section::Editor => panels.editor.request(&start_query),
                 Section::Playtest => {}
                 _ => panels.search.request(&start_query),
             }
@@ -430,7 +446,7 @@ impl ViewerApp {
         Self {
             thumbs,
             preview: ImageCache::new(None, 8, None),
-            layout_tex: ImageCache::new(Some(512), 240, None),
+            layout_tex: ImageCache::new(None, 240, None),
             font_tex: ImageCache::new(None, 8, None),
             dirs,
             pool: Pool::new(6),
@@ -507,10 +523,6 @@ impl ViewerApp {
                     data.areas = index;
                     "map areas"
                 }
-                BootMsg::Failed(e) => {
-                    self.boot_error = Some(e);
-                    continue;
-                }
             };
             self.boot_step = (self.boot_step.0 + 1, label);
             // global search results may now include the new family
@@ -572,7 +584,7 @@ impl ViewerApp {
         self.opened.clear();
         self.thumbs = ImageCache::new(Some(176), 700, Some(self.dirs.thumbs.clone()));
         self.preview = ImageCache::new(None, 8, None);
-        self.layout_tex = ImageCache::new(Some(512), 240, None);
+        self.layout_tex = ImageCache::new(None, 240, None);
         self.font_tex = ImageCache::new(None, 8, None);
     }
 
@@ -622,9 +634,19 @@ impl ViewerApp {
         self.section = Section::Scripts;
     }
 
+    pub fn open_script_at(&mut self, area: &str, line: usize, symbol: &str) {
+        self.panels.scripts.open_at(area, line, symbol);
+        self.section = Section::Scripts;
+    }
+
     pub fn open_tables(&mut self, query: &str) {
         self.panels.tables.request(query);
         self.section = Section::Tables;
+    }
+
+    pub fn open_monster(&mut self, row: usize) {
+        self.panels.monsters.request(&row.to_string());
+        self.section = Section::Monsters;
     }
 
     pub fn open_audio(&mut self, query: &str) {
@@ -715,6 +737,8 @@ impl ViewerApp {
             ),
             Section::Layouts => format!("{} files", human_count(data.layouts.items.len())),
             Section::Scripts => format!("{} packs", human_count(data.scripts.items.len())),
+            Section::Items => "Items & equipment (syscmn/item.json)".to_string(),
+            Section::Monsters => "Monsters (enemy_base + enemy_battle)".to_string(),
             Section::Tables => format!("{} tables", human_count(data.tables.items.len())),
             Section::Audio => format!("{} streams", human_count(data.audio.streams.len())),
             Section::Code => format!("{} functions", human_count(data.code.functions.len())),
@@ -723,13 +747,6 @@ impl ViewerApp {
             Section::Editor => format!("{} decoded maps", human_count(data.areas.areas.len())),
             _ => String::new(),
         }
-    }
-
-    fn global_search(&mut self, query: &str) {
-        if query.trim().is_empty() {
-            return;
-        }
-        self.open_search(query);
     }
 }
 
@@ -849,6 +866,8 @@ impl ViewerApp {
             Section::Models => panels::models::show(self, ui),
             Section::Layouts => panels::layouts::show(self, ui),
             Section::Scripts => panels::scripts::show(self, ui),
+            Section::Items => panels::items::show(self, ui),
+            Section::Monsters => panels::monsters::show(self, ui),
             Section::Tables => panels::tables::show(self, ui),
             Section::Audio => panels::audio::show(self, ui),
             Section::Code => panels::code::show(self, ui),
@@ -860,26 +879,16 @@ impl ViewerApp {
     }
 }
 
-/// Helper used by panels that draw a GPU viewport.
-pub fn paint_mesh_viewport(
-    ui: &mut egui::Ui,
-    renderer: Arc<Mutex<GlRenderer>>,
-    camera: &crate::render::camera::Camera,
-    opts: crate::render::gpu::RenderOptions,
-    mesh: Option<(u64, Arc<crate::render::mesh::Mesh>)>,
-) -> egui::Response {
-    paint_mesh_viewport_posed(ui, renderer, camera, opts, mesh, None)
-}
-
-/// Like `paint_mesh_viewport`, with an optional animated vertex set (a nonzero
-/// serial plus a full GPU vertex array) drawn in place of the uploaded vertices.
+/// Helper used by panels that draw a GPU viewport, with an optional animated
+/// vertex set (a nonzero serial plus a full GPU vertex array) drawn in place of
+/// the uploaded vertices.
 pub fn paint_mesh_viewport_posed(
     ui: &mut egui::Ui,
     renderer: Arc<Mutex<GlRenderer>>,
     camera: &crate::render::camera::Camera,
     opts: crate::render::gpu::RenderOptions,
     mesh: Option<(u64, Arc<crate::render::mesh::Mesh>)>,
-    pose: Option<(u64, Arc<Vec<f32>>)>,
+    pose: Option<crate::data::rig::PoseFrame>,
 ) -> egui::Response {
     paint_mesh_viewport_scene(ui, renderer, camera, opts, mesh, pose, None, true)
 }
@@ -896,7 +905,7 @@ pub fn paint_mesh_viewport_scene(
     camera: &crate::render::camera::Camera,
     opts: crate::render::gpu::RenderOptions,
     mesh: Option<(u64, Arc<crate::render::mesh::Mesh>)>,
-    pose: Option<(u64, Arc<Vec<f32>>)>,
+    pose: Option<crate::data::rig::PoseFrame>,
     instances: Option<Instances>,
     keep_clear_texels: bool,
 ) -> egui::Response {
@@ -939,10 +948,13 @@ pub fn paint_mesh_viewport_scene(
                 // (Models, Maps) must not draw the level editor's last actors
                 r.set_instances(Vec::new());
             }
-            if let Some((serial, data)) = &pose {
-                if *serial != r.pose_serial {
-                    r.update_vertices(*serial, data);
+            if let Some(p) = &pose {
+                if p.serial != r.pose_serial {
+                    r.update_vertices(p.serial, &p.vertices);
                 }
+                r.set_vis_overrides(Some(&p.vis));
+            } else {
+                r.set_vis_overrides(None);
             }
             r.paint([vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px], &camera, &opts);
         })),

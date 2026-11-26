@@ -268,9 +268,12 @@ def stage_member(pack_path: str, member: str, replacement: Path, mod_dir: Path,
     # Build on the mod's copy when it already has this pack, so a second member edit in the
     # same pack (e.g. item.bxon and item_kana_order.bxon in syscmn.pack) keeps the first one.
     base = target if target.is_file() else original_pack
+    _refuse_shrinking_grown_table(pack_rel, member, replacement, target)
     built = rebuild_pack(base, member, replacement, built_out)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(built)
+    if Path(mod_dir).resolve() == (PROJECT_ROOT / "mod").resolve():
+        mirror_grown_tables(pack_rel, built, target)
     return {
         "pack": "/" + pack_rel,
         "member": member,
@@ -280,6 +283,66 @@ def stage_member(pack_path: str, member: str, replacement: Path, mod_dir: Path,
         "original_size": original_pack.stat().st_size,
         "sha256": sha256_bytes(built),
     }
+
+
+# Tables that tools/table_extend.py can grow (one row per map / item / monster id). Their mod copy is mirrored
+# to build/mod_tables/<pack without .pack>/<member> (same layout as game_data/packs) with the mod pack's size and
+# mtime in build/mod_tables/index.json, so DQXI Studio opens the grown table instead of the retail one.
+MOD_TABLES = PROJECT_ROOT / "build" / "mod_tables"
+
+
+def _grown_members() -> set[tuple[str, str]]:
+    from tools import table_extend as T
+
+    return set(T.MAP_TABLES) | set(T.ITEM_TABLES) | {T.ITEM_ORDER} | set(T.MONSTER_TABLES) | set(T.CHEST_TABLES)
+
+
+def _bxon_count(data: bytes) -> int | None:
+    if len(data) < 0x28 or data[:4] != b"BXON":
+        return None
+    return struct.unpack_from("<I", data, 0x20)[0]
+
+
+def _refuse_shrinking_grown_table(pack_rel: str, member: str, replacement: Path, target: Path) -> None:
+    """A table with new rows (table_extend) must never be replaced by a copy with fewer rows: code.bin expects
+    the grown count and the game would crash. This happens when an editor saves a table it read before the growth."""
+    if (pack_rel, member) not in _grown_members() or not target.is_file():
+        return
+    from tools import pack as packlib
+
+    cur = next((e.data for e in packlib.Pack.parse(target.read_bytes()).entries if e.name == member), None)
+    new = Path(replacement).read_bytes()
+    a, b = _bxon_count(bytes(cur or b"")), _bxon_count(new)
+    if member == "item_kana_order.bxon" and cur is not None:
+        a, b = struct.unpack_from("<I", cur, 0x20)[0], struct.unpack_from("<I", new, 0x20)[0]
+    if a is not None and b is not None and b < a:
+        raise ExportError(f"{pack_rel}:{member} in the mod has {a} rows (new entries were added), the replacement only "
+                          f"{b}. It was read before the new rows existed; reopen it and redo the change.")
+
+
+def mirror_grown_tables(pack_rel: str, built: bytes, target: Path) -> None:
+    """Write the grown tables of this pack to build/mod_tables (see MOD_TABLES)."""
+    wanted = {m for p, m in _grown_members() if p == pack_rel}
+    if not wanted:
+        return
+    from tools import pack as packlib
+
+    index_file = MOD_TABLES / "index.json"
+    try:
+        index = json.loads(index_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        index = {}
+    st = target.stat()
+    for e in packlib.Pack.parse(built).entries:
+        if e.name not in wanted:
+            continue
+        rel = f"{pack_rel[:-5]}/{e.name[:-5]}"            # syscmn.pack + item.bxon -> syscmn/item
+        out = MOD_TABLES / f"{rel}.bxon"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(bytes(e.data))
+        index[rel] = {"pack": pack_rel, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    index_file.parent.mkdir(parents=True, exist_ok=True)
+    index_file.write_text(json.dumps(index, indent=1), encoding="utf-8")
 
 
 def schema_pack_for(table: str) -> tuple[str, str]:
@@ -824,10 +887,12 @@ def inspect_ips(ips: bytes, code: dict) -> dict:
 # targets
 # --------------------------------------------------------------------------- #
 def build_luma(mod: dict, changes: list[dict], code: dict, out_dir: Path,
-               title_id: str, code_mode: str) -> dict:
+               title_id: str, code_mode: str, allow_new: bool = False) -> dict:
     root = out_dir / "luma"
     adds = [c["path"] for c in changes if c.get("add")]
-    if adds:
+    # Azahar's LayeredFS adds paths the RomFS lacks (proven: docs/NEW_IDS.md, new map ids); Luma on a console
+    # is not tested with them yet, so only the emulator flows pass allow_new.
+    if adds and not allow_new:
         raise ExportError(
             "Luma3DS LayeredFS can only replace RomFS paths that already exist; "
             "it never mounts added ones.  New file(s) not supported on this "
@@ -849,6 +914,13 @@ def build_luma(mod: dict, changes: list[dict], code: dict, out_dir: Path,
 
     native = {"changed": code["changed"], "format": None, "file": None, "bytes": 0}
     if code["changed"]:
+        # On a console Luma writes its LayeredFS payload into the code after loading code.bin/code.ips;
+        # Azahar does not, so only this check catches a collision (tools/luma_check.py)
+        from tools import luma_check
+        problems = luma_check.check(Path(code["path"]).read_bytes())
+        if problems:
+            raise ExportError("this code.bin would crash a real 3DS with Luma's game patching: "
+                              + "; ".join(problems) + ".  Move the code cave (see tools/luma_check.py).")
         if code_mode == "bin":
             target = title_root / "code.bin"
             shutil.copyfile(code["path"], target)
@@ -1094,7 +1166,7 @@ def read_title_id() -> str:
 
 
 def export(mod_dir: Path, out_dir: Path, target: str, code_mode: str,
-           no_rom: bool) -> tuple[dict, int]:
+           no_rom: bool, allow_new: bool = False) -> tuple[dict, int]:
     started = time.time()
     for needed in (ORIGINAL_ROMFS, RETAIL_CODE):
         if not needed.is_file():
@@ -1173,7 +1245,7 @@ def export(mod_dir: Path, out_dir: Path, target: str, code_mode: str,
         if target in ("luma", "all"):
             print("Exporting Luma3DS LayeredFS folder ...")
             report["targets"]["luma"] = build_luma(
-                mod, changes, mod["code"], out_dir, title_id, code_mode)
+                mod, changes, mod["code"], out_dir, title_id, code_mode, allow_new)
             print(f"  -> {report['targets']['luma']['title_dir']} (validated)")
         if target in ("3ds", "all"):
             print("Exporting .3ds image ...")
@@ -1212,6 +1284,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="output folder (default: out/)")
     ap.add_argument("--code", choices=["ips", "bin"], default="ips",
                     help="native patch format for Luma: code.ips (small) or code.bin")
+    ap.add_argument("--allow-new-files", action="store_true",
+                    help="luma target: also write RomFS files the game does not have (new levels). Azahar loads "
+                         "them; a console with Luma is untested, use --target 3ds / cia there")
     ap.add_argument("--no-rom", action="store_true",
                     help="build only the validated out/3ds/romfs.bin, skip the 4 GiB repack")
     stage = ap.add_argument_group("staging an edit into mod/romfs")
@@ -1245,7 +1320,7 @@ def main(argv: list[str] | None = None) -> int:
             print("=" * 78)
             return 0
         report, exit_code = export(Path(args.mod), Path(args.out), args.target,
-                                   args.code, args.no_rom)
+                                   args.code, args.no_rom, args.allow_new_files)
     except ExportError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

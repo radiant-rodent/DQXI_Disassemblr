@@ -14,9 +14,10 @@ use std::sync::Arc;
 
 use eframe::egui;
 
-use crate::data::rig::{Rig, Skin};
+use crate::data::rig::{PoseFrame, Rig, Skin};
 use crate::render::mesh::Mesh;
 use crate::theme;
+use crate::ui::icons::{self, Icon};
 use crate::utils::Pool;
 
 /// The game runs its skeletal animations at 30 frames per second.
@@ -35,7 +36,7 @@ pub struct Motion {
 }
 
 /// Bump when `SpicaRef rig` output changes, so stale files in build/rig_cache are not reused.
-const RIG_CACHE_VERSION: u32 = 2;
+const RIG_CACHE_VERSION: u32 = 5;
 
 /// game_assets/animations/compat.json: model -> skeleton -> working sets/clips.
 struct Compat {
@@ -94,7 +95,7 @@ pub struct AnimPlayer {
     token: u64,
     loading: bool,
     status: String,
-    posed: Option<(u64, Arc<Vec<f32>>)>,
+    posed: Option<PoseFrame>,
     serial: u64,
     dirty: bool,
     /// context time at which the suggested motion should load
@@ -108,6 +109,8 @@ pub struct AnimPlayer {
     export_rx: Option<Receiver<String>>,
     /// the viewport still shows an animated pose that must be replaced by the bind pose
     restore: bool,
+    /// res_model3d -> res_skelton_param motion packs (loaded once)
+    game_families: Option<HashMap<String, (String, u8)>>,
 }
 
 impl Default for AnimPlayer {
@@ -141,6 +144,7 @@ impl Default for AnimPlayer {
             only: None,
             export_rx: None,
             restore: false,
+            game_families: None,
         }
     }
 }
@@ -166,6 +170,80 @@ fn motion_key(model: &str) -> Option<String> {
         return Some(format!("r{:03}_", digits(rest, 3)?));
     }
     None
+}
+
+/// Reads a BXON array table: (row count, file offset of row 0).
+fn bxon_rows(buf: &[u8]) -> Option<(usize, usize)> {
+    if buf.len() < 0x28 || &buf[..4] != b"BXON" {
+        return None;
+    }
+    let cnt = u32::from_le_bytes(buf[0x20..0x24].try_into().ok()?) as usize;
+    let rel = u32::from_le_bytes(buf[0x24..0x28].try_into().ok()?) as usize;
+    Some((cnt, 0x24usize.checked_add(rel)?))
+}
+
+/// String behind a self-relative u32 pointer at `pos`.
+fn bxon_str(buf: &[u8], pos: usize) -> Option<String> {
+    let rel = u32::from_le_bytes(buf.get(pos..pos + 4)?.try_into().ok()?) as usize;
+    let at = pos.checked_add(rel)?;
+    let tail = buf.get(at..)?;
+    let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    Some(String::from_utf8_lossy(&tail[..end]).into_owned())
+}
+
+/// The game's own model -> motion pack assignment.
+/// `gamecmn/res_model3d.bxon` rows are 12 bytes: +0 code ("cha05504"), +4 u8 index into
+/// `gamecmn/res_skelton_param.bxon` (motion family, e.g. "npc002_002"), +5 u8 variant pack
+/// (`<family>_<variant:03>_*`, 0 = family pack only). A zero u16 at +4 is the generic default
+/// (also on the party members, whose real packs are pcNNN_*), so those are left out.
+/// Key: lower-case model code without the a/b/c variant letter.
+fn load_game_motion_families(root: &Path) -> HashMap<String, (String, u8)> {
+    let mut out = HashMap::new();
+    let packs = root.join("game_data").join("packs").join("gamecmn");
+    let (Ok(m3d), Ok(skel)) = (std::fs::read(packs.join("res_model3d.bxon")), std::fs::read(packs.join("res_skelton_param.bxon"))) else {
+        return out;
+    };
+    let (Some((cnt_s, start_s)), Some((cnt_m, start_m))) = (bxon_rows(&skel), bxon_rows(&m3d)) else {
+        return out;
+    };
+    let families: Vec<String> = (0..cnt_s).map(|i| bxon_str(&skel, start_s + i * 8).unwrap_or_default()).collect();
+    for i in 0..cnt_m {
+        let off = start_m + i * 12;
+        let (Some(code), Some(&fam), Some(&var)) = (bxon_str(&m3d, off), m3d.get(off + 4), m3d.get(off + 5)) else {
+            continue;
+        };
+        if fam == 0 && var == 0 {
+            continue;
+        }
+        if let Some(f) = families.get(fam as usize).filter(|f| !f.is_empty()) {
+            out.insert(code.to_ascii_lowercase(), (f.clone(), var));
+        }
+    }
+    out
+}
+
+/// "cha05504b_h" -> "cha05504": model code as `res_model3d` lists it.
+fn model_code_stem(model: &str) -> String {
+    let m = model.to_ascii_lowercase();
+    let m = m.split('_').next().unwrap_or(&m).to_string();
+    let digits_end = m.char_indices().filter(|(_, c)| c.is_ascii_digit()).map(|(i, _)| i + 1).last().unwrap_or(m.len());
+    m[..digits_end].to_string()
+}
+
+/// Motion packs the game itself loads for `model`, best first (battle variant, battle family,
+/// field variant, field family), or empty when the table has no specific entry.
+fn game_motion_packs(families: &HashMap<String, (String, u8)>, model: &str) -> Vec<String> {
+    let Some((fam, var)) = families.get(&model_code_stem(model)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for kind in ["btl", "fld", "ui2"] {
+        if *var != 0 {
+            out.push(format!("{fam}_{var:03}_{kind}"));
+        }
+        out.push(format!("{fam}_{kind}"));
+    }
+    out
 }
 
 fn scan_motions(root: &Path) -> Vec<Motion> {
@@ -237,6 +315,19 @@ impl AnimPlayer {
             (true, true) => "no animation works on this rig".into(),
             (true, false) => format!("{} motion packs work on this rig", motions.len()),
         };
+        // The game's own assignment (res_model3d -> res_skelton_param) wins: NPC-rig bosses such as
+        // cha05504 (Sinderella) use npc002_002_002_*, which the pcNNN name guess below cannot find.
+        let families = self.game_families.get_or_insert_with(|| load_game_motion_families(root));
+        let game_packs = game_motion_packs(families, name);
+        let game_pref: Vec<usize> =
+            game_packs.iter().filter_map(|p| motions.iter().position(|m| &m.set == p)).collect();
+        if !game_pref.is_empty() {
+            self.suggested = game_pref;
+            self.motion = None;
+            self.motions = Some(motions);
+            self.auto_at = Some(now + AUTO_LOAD_DELAY);
+            return;
+        }
         self.suggested = match motion_key(name) {
             Some(key) => motions
                 .iter()
@@ -249,8 +340,29 @@ impl AnimPlayer {
         if self.suggested.is_empty() {
             self.suggested = (0..motions.len()).filter(|&i| !motions[i].set.starts_with("cs/")).take(1).collect();
         }
-        // prefer the field motions (walking, idling) when a model has several packs
-        self.suggested.sort_by_key(|&i| !motions[i].name.ends_with("_fld"));
+        // High-poly battle monster models (m*_h) are rigged for *_btl packs;
+        // field packs (*_fld) are authored for *_l and can have inverted root bones (e.g. m042a_h).
+        let prefer_btl = name.starts_with('m') && name.ends_with("_h");
+        self.suggested.sort_by_key(|&i| {
+            let mn = &motions[i].name;
+            if prefer_btl {
+                if mn.ends_with("_btl") {
+                    0
+                } else if mn.ends_with("_ui2") {
+                    1
+                } else if mn.ends_with("_fld") {
+                    2
+                } else {
+                    3
+                }
+            } else if mn.ends_with("_fld") {
+                0
+            } else if mn.ends_with("_btl") {
+                1
+            } else {
+                2
+            }
+        });
         self.motion = None;
         self.motions = Some(motions);
         self.auto_at = self.suggested.first().map(|_| now + AUTO_LOAD_DELAY);
@@ -462,7 +574,11 @@ impl AnimPlayer {
                 if self.anim.is_some() && skin.matched > 0 {
                     let matrices = rig.skin_matrices(self.anim, self.time);
                     self.serial += 1;
-                    self.posed = Some((self.serial, Arc::new(skin.pose(&rig, &matrices))));
+                    self.posed = Some(PoseFrame {
+                        serial: self.serial,
+                        vertices: Arc::new(skin.pose(&rig, &matrices)),
+                        vis: Arc::new(rig.vis_overrides(self.anim, self.time)),
+                    });
                     self.restore = true;
                 } else if self.posed.take().is_some() {
                     return std::mem::take(&mut self.restore);
@@ -472,7 +588,7 @@ impl AnimPlayer {
         false
     }
 
-    pub fn posed(&self) -> Option<(u64, Arc<Vec<f32>>)> {
+    pub fn posed(&self) -> Option<PoseFrame> {
         self.posed.clone()
     }
 
@@ -551,10 +667,14 @@ impl AnimPlayer {
                     self.playing = p.is_some();
                 }
                 let has = self.anim.is_some();
-                if ui
-                    .add_enabled(has, egui::Button::new(if self.playing { "Pause" } else { "Play" }))
-                    .on_hover_text("Space")
-                    .clicked()
+                if icons::icon_button(
+                    ui,
+                    if self.playing { Icon::Pause } else { Icon::Play },
+                    self.playing && has,
+                    has,
+                    "Play / Pause skeletal animation [Space]",
+                )
+                .clicked()
                 {
                     if !self.playing && self.time >= self.animation_length() {
                         self.time = 0.0;
@@ -594,7 +714,7 @@ impl AnimPlayer {
                     Some(s) => format!("Export game_assets/blender/<model>.glb (joints, skin weights = weight paint, textures, the model's default motion sets plus {s}, as actions) and open it in Blender"),
                     None => "Export game_assets/blender/<model>.glb (joints, skin weights = weight paint, textures, the model's own motion sets as actions) and open it in Blender".to_string(),
                 };
-                if ui.add_enabled(!busy, egui::Button::new(if busy { "Exporting\u{2026}" } else { "Rigged \u{2192} Blender" })).on_hover_text(tip).clicked() {
+                if ui.add_enabled(!busy, egui::Button::new(if busy { "Exporting\u{2026}" } else { "Rigged -> Blender" })).on_hover_text(tip).clicked() {
                     self.start_export(pool, root, set);
                 }
             }

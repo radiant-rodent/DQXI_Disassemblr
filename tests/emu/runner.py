@@ -142,7 +142,7 @@ def export(ws: Path, out: Path, code_mode: str) -> dict:
     """Run the real exporter (validates, checks ARMv6K, writes Luma/.3ds)."""
     shutil.rmtree(out, ignore_errors=True)
     cmd = [sys.executable, str(ROOT / "tools" / "export_mod.py"), "--mod", str(ws),
-           "--out", str(out), "--target", "luma", "--code", code_mode]
+           "--out", str(out), "--target", "luma", "--code", code_mode, "--allow-new-files"]
     print("  $", " ".join(cmd))
     proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=600)
     if proc.returncode != 0:

@@ -14,9 +14,10 @@ They are separate from the 3D data and were never exported before:
     Areas, AnimRGBA, AnimData, CharacterDepth, Name, BlockData00 (itself holding BlockInfo, Layers, ChipInfos,
     Indices, Geography). Decoded here (verified by rendering b001_101a, b002_101a, b011_001a):
 
-    BlockInfo (u16 words) w[2], w[3] = map size in pixels; base grid = 16 px cells, w[20] columns,
-              rows = w[18] - w[14] + 1; overlay grid = 8 px cells starting at cell (w[13], w[15]),
-              w[21] columns, rows = w[19] - w[15] + 1.
+    BlockInfo (u16 words) w[2], w[3] = map size in pixels; base grid = 16 px cells starting at cell (w[12], w[14]),
+              w[20] columns (= w[16] - w[12] + 1), rows = w[18] - w[14] + 1; overlay grid = 8 px cells starting at
+              cell (w[13], w[15]), w[21] columns, rows = w[19] - w[15] + 1. The base origin is (0, 0) in all but 7
+              maps (m006_001a Cobblestone Falls starts at row 6, f002_102a at (10, 10)); ignoring it shifts the ground.
     ChipInfos 6-byte records: u8 column, u8 row of the tile in its sheet, u8 ?, u8 attributes (collision kind),
               u8 ?, u8 flags.  Base cells use 16x16 tiles of the rgb sheet, overlay cells 8x8 tiles of the rgba sheet.
     Indices   u16 chip ids, one block per layer: one or two 16 px base layers (rgb sheet; the first is complete and
@@ -71,7 +72,27 @@ SCENES = ROOT / "game_assets" / "maps"
 OUT_TILES = ROOT / "game_assets" / "maps2d"  # per background: chipmap.json, indices.bin, rgb_<time>.png, rgba_<time>.png
 TIMES = ("daytime", "evening", "night", "morning")
 
-ACTOR_ARRAYS = ("+0xD8", "+0xE0", "+0xF8")
+ACTOR_ARRAYS = ("+0xD8", "+0xF8")
+
+# Party layouts (camps and party scenes, 77 levels): +0xE0 60-byte records, one per party member, NOT NPC actors
+# (reading them as actors gave every one x = 0 and a pointer as y). u16 slot +0x28, u8 player id +0x2A (1 Erik,
+# 2 Veronica, 3 Serena, 4 Sylvando, 5 Jade, 6 Rab, 7 Hendrik: GetPlayerID, the camp script's "7 = Graig"), u16 x +0x2C,
+# y +0x2E, facing +0x30. Sprite p{id:02}01 (p0701 = Hendrik's purple armour). Each layout also has two +0xF0 36-byte
+# records: x +0x10, y +0x12, kind +0x18: 2 = forge (sits on the camp's anvil tiles), 4 = horse; classes
+# GmBlacksmithStand2DActor / GmHorse2D. The camp script (script/camp OnPreSetupLevel) enables ONE layout at random:
+# level work 10/11/12 (13/14/15 after global flag 418) + 19 when Hendrik is in the party.
+PARTY_NAMES = {1: "Erik", 2: "Veronica", 3: "Serena", 4: "Sylvando", 5: "Jade", 6: "Rab", 7: "Hendrik",
+               27: "Serena (story variant)"}
+# id 27 always stands on Serena's own spot in the same layout (a later-story Serena; which sprite the game uses is
+# not traced, so her usual one is shown)
+PARTY_SPRITES = {27: "p0301a"}
+# kind -> (label, sprite): g0536a is the Fun-sized Forge sheet, a0001a the white horse
+CAMP_PROPS = {2: ("Forge", "g0536a"), 4: ("Horse", "a0001a")}
+
+# 2D monster zone: +0x00 48-byte records, the 2D twin of the 3D 88-byte zone (docs/ENCOUNTERS.md): three
+# {u32 count, u32 self-relative pointer} lists at +0x00/+0x08/+0x10 of 12-byte entries {u32 encounter A, u32 B,
+# u8 condition, 3 pad} = story phases 1..3 (ids start x0/x1/x2 like 3D), rect x, y, w, h u16 at +0x18 in 8 px cells,
+# u8 +0x20 (10 / 5, unknown: density?). 1,410 zones in 210 levels; every id is an encount_table key.
 
 # 2D gimmicks (interactable objects). array -> (record size, label, sprite-type offset, x offset, y offset, drop-row offset).
 # The sprite type is an index into gamecmn/res_model2d's names (g0030 = chest ...), like an actor's npc_list word 10.
@@ -134,27 +155,42 @@ def chp_sections(d: bytes) -> dict[str, tuple[int, int, int]]:
     return out
 
 
+def chp_blocks(data: bytes) -> tuple[list[str], int, tuple[int, int]]:
+    """(BlockDataNN names, floor count, map size in px) from the Header section (payload u16s: +0x10 cell sizes 16, 8,
+    16, 8; +0x18 width, height; +0x1C floors; +0x1E block count). One floor with several blocks = a map cut into
+    chunks (the world maps w001_*: 437 blocks of 256x256 px, each BlockInfo gives its pixel origin at w[0], w[1] and
+    absolute cell origins); several floors = one full-size block per floor (b002_111a: 3, b011_101a: 2), floor 0
+    is the one shown."""
+    s = chp_sections(data)
+    blocks = sorted((k for k in s if k.startswith("BlockData") and "/" not in k), key=lambda k: int(k[9:]))
+    h = s["Header"][0]
+    width, height, floors = struct.unpack_from("<3H", data, h + 0x18)
+    return blocks, floors, (width, height)
+
+
 class ChipMap:
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, block: str = "BlockData00"):
         s = chp_sections(data)
-        bi_off = s["BlockData00/BlockInfo"][0]
+        bi_off = s[f"{block}/BlockInfo"][0]
         w = struct.unpack_from("<24H", data, bi_off)
+        self.block = block
         self.width, self.height = w[2], w[3]
+        self.base_x, self.base_y = w[12], w[14]
         self.base_cols = w[20]
         self.base_rows = w[18] - w[14] + 1
         self.ov_x, self.ov_y = w[13], w[15]
         self.ov_cols = w[21]
         self.ov_rows = w[19] - w[15] + 1
-        co, cn, _ = s["BlockData00/ChipInfos"]
+        co, cn, _ = s[f"{block}/ChipInfos"]
         self.chips = [data[co + 6 * i:co + 6 * i + 6] for i in range(cn // 6)]
-        io, isz, _ = s["BlockData00/Indices"]
+        io, isz, _ = s[f"{block}/Indices"]
         ids = struct.unpack_from(f"<{isz // 2}H", data, io)
         base = self.base_cols * self.base_rows
         size = self.ov_cols * self.ov_rows
         # Layers = u32 start offsets (in ids) of each layer; trailing entries past the data or out of order are junk
         # (b002_101a's 4th entry, d017_003a's last two) and m014_002a's list stops early, so every block is then cut
         # into base-sized (16 px) and overlay-sized (8 px) layers by its length.
-        lo, lsz, _ = s["BlockData00/Layers"]
+        lo, lsz, _ = s[f"{block}/Layers"]
         starts: list[int] = []
         for o in struct.unpack_from(f"<{lsz // 4}I", data, lo):
             if o >= len(ids) or (starts and o <= starts[-1]):
@@ -185,10 +221,11 @@ class ChipMap:
         return {
             "width": self.width,
             "height": self.height,
-            "base_grid": [self.base_cols, self.base_rows, 16],
+            "base_grid": [self.base_x, self.base_y, self.base_cols, self.base_rows, 16],
             "overlay_grid": [self.ov_x, self.ov_y, self.ov_cols, self.ov_rows, 8],
             "overlay_layers": len(self.overlays),
             "chips": len(self.chips),
+            "chunks": getattr(self, "chunks", 1),
         }
 
 
@@ -230,7 +267,14 @@ def sheets(level: str) -> dict[str, "object"]:
 def render(level: str, time: str = "daytime", tex: dict | None = None):
     from PIL import Image
 
-    cm = ChipMap((BG / level / f"{level}.chp").read_bytes())
+    raw = (BG / level / f"{level}.chp").read_bytes()
+    blocks, floors, size = chp_blocks(raw)
+    chunked = floors == 1 and len(blocks) > 1
+    maps = [ChipMap(raw, b) for b in (blocks if chunked else blocks[:1])]
+    cm = maps[0]
+    if chunked:  # the whole map: report its full size, not the first chunk's
+        cm.width, cm.height = size
+        cm.chunks = len(maps)
     tex = tex or sheets(level)
     rgb = tex.get(f"{level}_rgb_{time}")
     rgba = tex.get(f"{level}_rgba_{time}")
@@ -241,23 +285,24 @@ def render(level: str, time: str = "daytime", tex: dict | None = None):
     cache: dict[tuple, object] = {}
 
     def tile(sheet, chip: int, size: int):
-        key = (id(sheet), chip, size)
+        key = (id(sheet), chip, size, part.block)  # every chunk has its own chip table
         if key not in cache:
-            e = cm.chips[chip] if chip < len(cm.chips) else b"\0" * 6
+            e = part.chips[chip] if chip < len(part.chips) else b"\0" * 6
             t = sheet.crop((e[0] * size, e[1] * size, e[0] * size + size, e[1] * size + size))
             cache[key] = transform(t, e[5])
         return cache[key]
 
-    if rgb is not None:
-        for layer in cm.base_layers:
-            for i, c in enumerate(layer):
-                if c != 0xFFFF:  # chip 0 is a real tile (usually the plain ground), not "empty"
-                    img.paste(tile(rgb, c, 16), ((i % cm.base_cols) * 16, (i // cm.base_cols) * 16))
-    if rgba is not None:
-        for layer in cm.overlays:
-            for i, c in enumerate(layer):
-                if c != 0xFFFF:
-                    img.alpha_composite(tile(rgba, c, 8), ((cm.ov_x + i % cm.ov_cols) * 8, (cm.ov_y + i // cm.ov_cols) * 8))
+    for part in maps:
+        if rgb is not None:
+            for layer in part.base_layers:
+                for i, c in enumerate(layer):
+                    if c != 0xFFFF:  # chip 0 is a real tile (usually the plain ground), not "empty"
+                        img.paste(tile(rgb, c, 16), ((part.base_x + i % part.base_cols) * 16, (part.base_y + i // part.base_cols) * 16))
+        if rgba is not None:
+            for layer in part.overlays:
+                for i, c in enumerate(layer):
+                    if c != 0xFFFF:
+                        img.alpha_composite(tile(rgba, c, 8), ((part.ov_x + i % part.ov_cols) * 8, (part.ov_y + i // part.ov_cols) * 8))
     return img, cm
 
 
@@ -279,7 +324,13 @@ def objects(level: str) -> list[dict]:
     root = decode_file(path)["root"]
     out: list[dict] = []
     names, have, glitter = _gimmick_tables()
-    for gi, entry in enumerate(_items(root.get("+0x34"))):
+    groups = root.get("+0x34") or {}
+    gbase = int(groups.get("$array", "0x0"), 16)
+    gsize = groups.get("element_size", 16)
+    enc_keys = None
+    for gi, entry in enumerate(_items(groups)):
+        # the level work id this group belongs to (scripts switch it with SetLevelWorkEnable)
+        work = raw[gbase + gi * gsize + 0x0C] if gbase + gi * gsize + 0x0C < len(raw) else gi
         for container in _items(entry.get("+0x04")):
             for key, node in container.items():
                 if not isinstance(node, dict) or "$array" not in node:
@@ -288,12 +339,37 @@ def objects(level: str) -> list[dict]:
                 for i in range(node["count"]):
                     at = base + i * es
                     rec = raw[at:at + es]
-                    obj = {"group": gi, "array": key, "index": i, "record_offset": hex(at), "size": es}
+                    obj = {"group": gi, "work": work, "array": key, "index": i, "record_offset": hex(at), "size": es}
                     layout = None
                     if key in ACTOR_ARRAYS and es == 60:
                         ident, x, y, word = struct.unpack_from("<4H", rec, 0x20)
                         obj.update(kind="actor", x=x, y=y, entity_id=ident, facing=word)
                         layout = "actor"
+                    elif key == "+0xE0" and es == 60:
+                        slot, player = struct.unpack_from("<HB", rec, 0x28)
+                        x, y, facing = struct.unpack_from("<3H", rec, 0x2C)
+                        sprite = PARTY_SPRITES.get(player, f"p{player:02d}01a")
+                        obj.update(kind="actor", x=x, y=y, facing=facing, party_member=player, slot=slot,
+                                   label=PARTY_NAMES.get(player, f"Party member {player}"),
+                                   sprite=sprite if sprite in have else "")
+                        obj["fields"] = {"x": 0x2C, "y": 0x2E}
+                    elif key == "+0xF0" and es == 36:
+                        x, y = struct.unpack_from("<HH", rec, 0x10)
+                        kind_id = rec[0x18]
+                        label, sprite = CAMP_PROPS.get(kind_id, (f"Camp object {kind_id}", ""))
+                        obj.update(kind="gimmick", x=x, y=y, camp_prop=kind_id, label=label,
+                                   sprite=sprite if sprite in have else "")
+                        obj["fields"] = {"x": 0x10, "y": 0x12}
+                    elif key == "+0x00" and es == 48:
+                        if enc_keys is None:
+                            from tools.map_tool import encounter_keys
+
+                            enc_keys = encounter_keys()
+                        zone = _zone2d(raw, at, enc_keys)
+                        if zone is None:
+                            continue
+                        obj.update(zone)
+                        obj["fields"] = {"x": 0x18, "y": 0x1A, "w": 0x1C, "h": 0x1E}
                     elif key == "+0xC0" and es == 36:
                         x, y, w, h = struct.unpack_from("<4H", rec, 0x10)
                         obj.update(kind="trigger", x=x, y=y, w=w, h=h)
@@ -342,6 +418,11 @@ def objects(level: str) -> list[dict]:
                             obj["glitter_row"] = row
                             item = glitter[row] if row < len(glitter) else 0xFFFF
                             obj["glitter_item"] = None if item == 0xFFFF else item
+                            fields["glitter_row"] = 0x12
+                        if key == "+0x170":
+                            # bookshelf: direct u16 item id (recipe book) at +0x1A (65535 = none), matching 3D +0x2A0 +0x3C
+                            obj["book_item"] = struct.unpack_from("<H", rec, 0x1A)[0]
+                            fields["book_item"] = 0x1A
                         obj["fields"] = fields
                     else:
                         continue
@@ -349,6 +430,37 @@ def objects(level: str) -> list[dict]:
                         obj["fields"] = FIELDS[layout]
                     out.append(obj)
     return out
+
+
+def _zone2d(raw: bytes, off: int, keys: set[int]) -> dict | None:
+    """A 2D monster zone (+0x00, 48 bytes) with its encounter lists as editor props, named like map_tool's 3D ones so
+    the Inspector's Monsters section reads them. None when a list does not hold encount_table ids."""
+    props = []
+    for phase, so in enumerate((0x00, 0x08, 0x10), 1):
+        count, ptr = struct.unpack_from("<II", raw, off + so)
+        if count == 0:
+            continue
+        base = off + so + 4 + ptr
+        if count > 40 or base + 12 * count > len(raw):
+            return None
+        for j in range(count):
+            e = base + 12 * j
+            a, b = struct.unpack_from("<II", raw, e)
+            if any(v != 0xFFFFFFFF and v not in keys for v in (a, b)):
+                return None
+            tag = f"story {phase}" + (f" #{j + 1}" if count > 1 else "")
+            hint = f"encounter id (row +0x5C of gamecmn/encount_table), list +0x{so:02X} entry {j}; 4294967295 = none"
+            props += [
+                {"name": f"{tag} \u00b7 A", "offset": f"0x{e:X}", "type": "u32", "value": a, "editable": True, "hint": hint},
+                {"name": f"{tag} \u00b7 B", "offset": f"0x{e + 4:X}", "type": "u32", "value": b, "editable": True,
+                 "hint": hint + ". B instead of A when the spawn flag is 1 (as in 3D; unproven)"},
+                {"name": f"{tag} \u00b7 when", "offset": f"0x{e + 8:X}", "type": "u8", "value": raw[e + 8], "editable": True,
+                 "hint": "condition bits (as in 3D)"},
+            ]
+    if not props:
+        return None
+    x, y, w, h = struct.unpack_from("<4H", raw, off + 0x18)
+    return {"kind": "monster_zone", "x": x, "y": y, "w": w, "h": h, "props": props}
 
 
 def glitter_rows() -> list[int]:
@@ -523,6 +635,7 @@ def apply_level2d(raw: bytes, section: dict) -> tuple[bytes, list[str]]:
     ``section`` (the ``level2d`` part of ``editor_projects/<level>.json``)::
 
         {"edits": [{"offset": "0xE1E", "value": 40}],                    u16 writes into retail records
+                   ({"type": "u32" | "u8"} for monster zone encounter ids)
          "ops":   [{"op": "duplicate", "offset": "0xDFC", "set": {"34": 40, "36": 37}},   copy; fields by offset in the record
                    {"op": "delete", "offset": "0x11B8"}]}
 
@@ -537,12 +650,14 @@ def apply_level2d(raw: bytes, section: dict) -> tuple[bytes, list[str]]:
     data = bytearray(raw)
     for e in section.get("edits") or []:
         off = int(str(e["offset"]), 16)
-        if off + 2 > len(data):
+        # u16 record fields by default; monster zone encounter ids are u32, their condition byte u8
+        fmt, top = {"u8": ("<B", 0xFF), "u16": ("<H", 0xFFFF), "u32": ("<I", 0xFFFFFFFF)}[e.get("type") or "u16"]
+        if off + struct.calcsize(fmt) > len(data):
             raise ValueError(f"2D edit offset 0x{off:X} is outside the {len(data)}-byte level2d.bxon")
         value = int(e["value"])
-        if not 0 <= value <= 0xFFFF:
-            raise ValueError(f"2D edit at 0x{off:X}: {value} does not fit a u16")
-        struct.pack_into("<H", data, off, value)
+        if not 0 <= value <= top:
+            raise ValueError(f"2D edit at 0x{off:X}: {value} does not fit a {e.get('type') or 'u16'}")
+        struct.pack_into(fmt, data, off, value)
     ops = section.get("ops") or []
     if not ops:
         return bytes(data), notes
@@ -599,6 +714,33 @@ def npc_sprites() -> dict[str, list[str]]:
     return out
 
 
+def sprite_frames() -> dict[str, list[int]]:
+    """sheet name -> [x, y, w, h] of its first animation frame, from ``2d/model/<sheet>/<base>.bspa``
+    ("SpriteAnimationBin"). Keyframes are 24-byte records: u32 time, u16 x, y, w, h, anchor x, anchor y, u16 ?, u16 ?,
+    u8 ? + "@@@" padding; the anchor is the frame centre in all but 12 of 440 files. g0535 (camp merchant stall,
+    256x128 sheet) has 72x64 frames, which no guess from the sheet size gets right. 443 sheets have one; the rest
+    (NPC rows of 16x32 frames, chests ...) keep the editor's size rules."""
+    from PIL import Image
+
+    out: dict[str, list[int]] = {}
+    for f in sorted(MODELS2D.glob("*/*.bspa")):
+        sheet = f.parent.name
+        png = ROOT / "game_assets" / "textures" / "2d_sprites" / f"{sheet}.png"
+        if not png.is_file():
+            continue
+        with Image.open(png) as im:
+            W, H = im.size
+        d = f.read_bytes()
+        for o in range(0x40, len(d) - 24, 4):
+            if d[o + 21:o + 24] != b"@@@":
+                continue
+            t, x, y, w, h = struct.unpack_from("<I4H", d, o)
+            if t == 0 and 0 < w <= W and 0 < h <= H and x + w <= W and y + h <= H:
+                out[sheet] = [x, y, w, h]
+                break
+    return out
+
+
 def _export_level(level: str) -> dict:
     result = {"level": level}
     try:
@@ -620,12 +762,16 @@ def _export_level(level: str) -> dict:
                 src = tex.get(f"{level}_{kind}_{time}")
                 if src is not None:
                     src.convert("RGBA").save(out / f"{kind}_{time}.png")
-        if "info" in result:
+        if result.get("info", {}).get("chunks", 1) > 1:
+            # chunked world map: the tile editor handles one block only, so the 2D view shows the rendered image
+            for stale in ("chipmap.json", "indices.bin"):
+                (OUT_TILES / level / stale).unlink(missing_ok=True)
+        elif "info" in result:
             out = OUT_TILES / level
             (out / "indices.bin").write_bytes(struct.pack(f"<{len(cm.ids)}H", *cm.ids))
             meta = {
                 "format": "DQXI_CHIPMAP", "level": level, "width": cm.width, "height": cm.height,
-                "base": [cm.base_cols, cm.base_rows], "overlay": [cm.ov_x, cm.ov_y, cm.ov_cols, cm.ov_rows],
+                "base": [cm.base_cols, cm.base_rows, cm.base_x, cm.base_y], "overlay": [cm.ov_x, cm.ov_y, cm.ov_cols, cm.ov_rows],
                 "layers": [{"kind": k, "start": a} for k, a in cm.layer_starts],
                 # per chip: sheet column, sheet row, attribute, animation, flags (orientation in bits 0x0E, 0x10 = overlay chip)
                 "chips": [[c[0], c[1], c[3], c[4], c[5]] for c in cm.chips],
@@ -634,6 +780,24 @@ def _export_level(level: str) -> dict:
     except Exception as exc:  # reported, the export goes on
         result["error"] = f"{type(exc).__name__}: {exc}"
     return result
+
+
+def bg_donors() -> dict[str, str]:
+    """level -> the level whose 2D tile map (2d/bg) it shows: u16 map id at +0x0E of its 28-byte ``syscmn/level_map``
+    row (0xFFFF = own map). +0x10 is the 3D room donor (tools/level_labels.py); the two differ for 85 levels, e.g.
+    f003_101a -> 2D b003_103a, b005_112b -> 2D b005_108a / 3D b005_112a. 453 of the 454 non-stub levels without own
+    tiles resolve to an existing map this way (p103_002a has no donor)."""
+    names = json.loads((SCENES / "entity_models.json").read_text(encoding="utf-8")).get("maps", [])
+    raw = (DATA / "syscmn" / "level_map.bxon").read_bytes()
+    out: dict[str, str] = {}
+    for i, name in enumerate(names):
+        at = 0x2C + i * 28
+        if not name or at + 28 > len(raw):
+            continue
+        d = struct.unpack_from("<H", raw, at + 0x0E)[0]
+        if d < len(names) and names[d] and names[d] != name:
+            out[name] = names[d]
+    return out
 
 
 def export(workers: int) -> int:
@@ -648,13 +812,17 @@ def export(workers: int) -> int:
     print(f"rendered {sum('times' in r for r in maps.values())}/{len(levels)} 2D maps (sprite sheets: tools/export_bch_assets.py)")
 
     table = npc_sprites()
-    (SCENES / "sprites2d.json").write_text(json.dumps({"format": "DQXI_SPRITES2D", "npc_sprites": table}), encoding="utf-8")
+    (SCENES / "sprites2d.json").write_text(json.dumps({"format": "DQXI_SPRITES2D", "npc_sprites": table, "frames": sprite_frames()}), encoding="utf-8")
 
-    # 2D scene per decoded level; b/c/d variants without a 2D map of their own use the a map (like the 3D room)
+    # 2D scene per decoded level. A level without a 2D map of its own uses its level_map donor (shared small rooms,
+    # story variants), else the a/b/c/d sibling's map (like the 3D room)
+    donors = bg_donors()
     written = 0
     for scene_dir in sorted(p for p in SCENES.iterdir() if (p / "scene.json").is_file()):
         level = scene_dir.name
         bg = level if level in maps and "times" in maps[level] else None
+        if bg is None and donors.get(level) in maps and "times" in maps[donors[level]]:
+            bg = donors[level]
         if bg is None:
             for letter in "abcd":
                 sib = level[:-1] + letter

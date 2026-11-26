@@ -28,6 +28,18 @@ pub const STEPS: &[Step] = &[
                functions by name or address. Ctrl+F jumps here from anywhere.",
     },
     Step {
+        section: Section::Items,
+        title: "Item editor & creator",
+        body: "Browse, filter and edit every consumable, weapon, armour and key item, hop between \
+               forge tiers (+0..+3), and create new items in unused placeholder slots.",
+    },
+    Step {
+        section: Section::Monsters,
+        title: "Monster editor & creator",
+        body: "Edit monster identity, level, scale and all 32 resistance slots together, jump to \
+               the 3D model, and clone monsters into unused placeholder slots.",
+    },
+    Step {
         section: Section::Tables,
         title: "Game data tables",
         body: "Items, monsters, spells and shops with typed fields. Names and descriptions are \

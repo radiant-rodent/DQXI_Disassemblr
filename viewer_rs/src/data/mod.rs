@@ -3,18 +3,26 @@
 pub mod areas;
 pub mod audio;
 pub mod code;
+pub mod code_usages;
 pub mod collision;
 pub mod dialogues;
+#[allow(dead_code)]
 pub mod files;
+pub mod new_ids;
 pub mod game_font;
+pub mod layout_anim;
+pub mod layout_edit;
 pub mod layout_scene;
 pub mod layouts;
 pub mod models;
 pub mod rig;
+pub mod script_types;
 pub mod scripts;
+pub mod symbols;
 pub mod tables;
 pub mod textures;
 pub mod versions;
+pub mod walk;
 
 use std::path::{Path, PathBuf};
 

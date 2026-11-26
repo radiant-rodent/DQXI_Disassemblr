@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use super::{file_size, rel_string, walk_ext};
+use super::rel_string;
 use crate::data::versions::{CodeChanges, GameVersions};
 use crate::utils::{read_text, Dirs};
 
@@ -15,11 +15,18 @@ pub struct Function {
     pub mode: String,
     pub file: PathBuf,
     pub status: String,
+    /// C prototype from the decompiler index (`void* Foo(u32 id)`), may be empty
+    pub signature: String,
     /// what the active game version's patch did here ("modified", "hook", "cave"), if anything
     pub patch: Option<String>,
 }
 
 impl Function {
+    /// `decomp/readable/functions/<name>_<addr>.c` (the readable view is named after the function).
+    pub fn readable_name(&self) -> String {
+        format!("{}_{:08x}.c", self.name, self.address)
+    }
+
     pub fn addr_hex(&self) -> String {
         format!("0x{:08X}", self.address)
     }
@@ -68,6 +75,13 @@ pub struct CodeIndex {
     /// the active game version's code patch (empty for the retail game)
     pub changes: CodeChanges,
     pub version_label: String,
+    /// function name -> index into `functions`
+    pub by_name: HashMap<String, usize>,
+    /// globals.h / structs.h
+    pub symbols: crate::data::symbols::CSymbols,
+    /// Find Usages: where each function / global is named (built in the background)
+    pub usages: crate::data::code_usages::UsageIndex,
+    readable_dir: PathBuf,
 }
 
 pub fn parse_addr(text: &str) -> Option<u32> {
@@ -127,6 +141,7 @@ impl CodeIndex {
                             .to_string(),
                         file: if rel.is_empty() { PathBuf::new() } else { dirs.root.join(rel) },
                         status: "ok".to_string(),
+                        signature: raw.get("signature").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         patch: None,
                     });
                 }
@@ -142,7 +157,69 @@ impl CodeIndex {
         }
         self.functions = functions;
         self.apply_version(dirs);
+        self.finish(dirs);
         self.ready = true;
+    }
+
+    /// Name index and header symbols for the code views.
+    fn finish(&mut self, dirs: &Dirs) {
+        self.by_name = self.functions.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
+        self.symbols = crate::data::symbols::CSymbols::load(&dirs.root.join("include"));
+        self.readable_dir = dirs.decomp.join("readable");
+        let functions_dir = self.readable_dir.join("functions");
+        let cat = crate::data::code_usages::Catalogue {
+            files: self
+                .functions
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| !f.file.as_os_str().is_empty())
+                .map(|(i, f)| (i, functions_dir.join(f.readable_name()), f.file.clone(), f.name.clone()))
+                .collect(),
+            names: self.by_name.keys().cloned().collect(),
+            by_addr: self.functions.iter().map(|f| (f.address, f.name.clone())).collect(),
+            globals: self.symbols.globals.keys().cloned().collect(),
+        };
+        self.usages = crate::data::code_usages::UsageIndex::start(cat);
+    }
+
+    /// The function whose bytes contain `addr`.
+    pub fn find_addr(&self, addr: u32) -> Option<usize> {
+        let idx = match self.addresses.binary_search(&addr) {
+            Ok(i) => return Some(i),
+            Err(0) => return None,
+            Err(i) => i - 1,
+        };
+        let f = self.functions.get(idx)?;
+        (addr < f.end()).then_some(idx)
+    }
+
+    /// Index for a name, `func_00336A38` / `FUN_00336a38` / `thunk_FUN_...` style names included.
+    pub fn find_name(&self, name: &str) -> Option<usize> {
+        if let Some(i) = self.by_name.get(name) {
+            return Some(*i);
+        }
+        let hex = name.rsplit('_').next()?;
+        if hex.len() == 8 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            let addr = u32::from_str_radix(hex, 16).ok()?;
+            return self.find_addr(addr).filter(|i| self.functions[*i].address == addr);
+        }
+        None
+    }
+
+    /// The leading comment of the function's readable source (what it does, evidence, signature).
+    pub fn doc_comment(&self, index: usize) -> Option<String> {
+        let f = self.functions.get(index)?;
+        let by_name = self.readable_dir.join("functions").join(f.readable_name());
+        let by_file = self.readable_dir.join("functions").join(f.file.file_name()?);
+        let path = [by_name, by_file].into_iter().find(|p| p.is_file()).unwrap_or_else(|| f.file.clone());
+        let mut buf = vec![0u8; 6000];
+        let n = {
+            use std::io::Read;
+            let mut file = std::fs::File::open(&path).ok()?;
+            file.read(&mut buf).ok()?
+        };
+        let text = String::from_utf8_lossy(&buf[..n]);
+        crate::data::symbols::leading_comment(&text)
     }
 
     /// Marks the functions the active game version's patch changed and adds its code caves.
@@ -169,6 +246,7 @@ impl CodeIndex {
                 mode,
                 file: PathBuf::new(),
                 status: "cave".into(),
+                signature: String::new(),
                 patch: Some("cave".into()),
             });
         }
@@ -215,6 +293,12 @@ impl CodeIndex {
                         base.join(rel)
                     },
                     status: status.to_string(),
+                    signature: value
+                        .get("signature")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim_end_matches(';')
+                        .to_string(),
                     patch: None,
                 });
             }
@@ -225,6 +309,7 @@ impl CodeIndex {
         self.decompiled_count = functions.iter().filter(|f| f.status == "ok").count();
         self.functions = functions;
         self.apply_version(dirs);
+        self.finish(dirs);
         self.ready = true;
     }
 

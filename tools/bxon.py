@@ -147,7 +147,7 @@ def _as_string(payload: bytes, at_eof: bool = False) -> bytes | None:
         body += b"@"
     if len(body) < 2 or body[-2:] != b"\0\0":
         return None
-    if len(payload) - len(body) > 2:
+    if len(payload) - len(body) > 7:  # the English patch pads strings with up to 7 @ (alignment filler)
         return None
     content = body[:-2]
     if len(content) % 2:
@@ -168,7 +168,7 @@ def _is_string_block(payload: bytes) -> bool:
     body = payload.rstrip(b"@")
     if len(body) % 2:
         body += b"@"
-    if len(body) < 2 or body[-2:] != b"\0\0" or len(payload) - len(body) > 3:
+    if len(body) < 2 or body[-2:] != b"\0\0" or len(payload) - len(body) > 7:
         return False
     for i in range(0, len(body) - 2, 2):
         if body[i] == 0 and body[i + 1] == 0:

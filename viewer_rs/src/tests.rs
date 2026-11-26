@@ -215,6 +215,10 @@ fn editor_rejects_non_finite_transforms() {
         deleted: false,
         new_from: None,
         props: Vec::new(),
+        work: None,
+        party_member: None,
+        camp_prop: None,
+        companion: None,
     };
     assert!(crate::ui::panels::editor::validate_objects(&[obj.clone()]).is_err());
     obj.position[1] = 1.0;
@@ -229,7 +233,7 @@ fn boot_timings() {
     use crate::data::*;
     let dirs = crate::utils::Dirs::detect();
     let t = std::time::Instant::now();
-    let mut lap = |label: &str| {
+    let lap = |label: &str| {
         println!("{label:>12}: {:>7.2}s", t.elapsed().as_secs_f32());
     };
     let mut textures = textures::TextureIndex::default();
@@ -254,7 +258,7 @@ fn boot_timings() {
     dialogues.stats();
     lap("dialogues");
     let mut areas = areas::AreaIndex::default();
-    areas.ensure(&dirs, &textures, &scripts, &audio, &layouts, &models, &mut dialogues);
+    areas.ensure(&dirs, &textures, &scripts, &audio, &models, &mut dialogues);
     lap("areas");
 }
 

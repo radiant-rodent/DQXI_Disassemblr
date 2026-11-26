@@ -1,9 +1,8 @@
 //! Map / area dossiers: every asset family cross referenced by area id.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 
-use super::{audio::AudioIndex, dialogues::DialogueDb, layouts::LayoutIndex, models::ModelIndex,
+use super::{audio::AudioIndex, dialogues::DialogueDb, models::ModelIndex,
             scripts::ScriptIndex, textures::TextureIndex};
 use crate::utils::Dirs;
 
@@ -111,7 +110,6 @@ impl AreaIndex {
         textures: &TextureIndex,
         scripts: &ScriptIndex,
         audio: &AudioIndex,
-        layouts: &LayoutIndex,
         models: &ModelIndex,
         dialogues: &mut DialogueDb,
     ) {
@@ -119,7 +117,7 @@ impl AreaIndex {
             return;
         }
         let mut buckets: HashMap<String, AreaDossier> = HashMap::new();
-        let mut push = |buckets: &mut HashMap<String, AreaDossier>, area: String| {
+        let push = |buckets: &mut HashMap<String, AreaDossier>, area: String| {
             buckets.entry(area.clone()).or_insert_with(|| AreaDossier {
                 area,
                 ..Default::default()
@@ -249,18 +247,4 @@ impl AreaIndex {
         files.truncate(40);
         dossier.dialogue_files = files;
     }
-}
-
-pub fn model_path(dirs: &Dirs, name: &str) -> Option<PathBuf> {
-    let direct = dirs.models.join("by_category");
-    if !direct.exists() {
-        return None;
-    }
-    for category in std::fs::read_dir(&direct).ok()?.flatten() {
-        let candidate = category.path().join(name);
-        if candidate.join(format!("{name}.obj")).exists() {
-            return Some(candidate);
-        }
-    }
-    None
 }

@@ -87,7 +87,12 @@ def npc_tables(names: dict) -> tuple[dict, dict]:
                 rows.append("")
                 continue
             stem = listing[w[7]]
-            model = stem + "abcdefgh"[(w[9] & 0xFF) % 8] if stem[0] in "cm" else stem
+            v = w[9] & 0xFF
+            if stem and stem[0] in "cma":
+                suf = chr(ord("a") + v) if v < 26 else chr(ord("a") + (v // 26 - 1)) + chr(ord("a") + (v % 26))
+                model = stem + suf
+            else:
+                model = stem
             rows.append(model)
         tables[str(number - 1)] = rows
     return regions, tables

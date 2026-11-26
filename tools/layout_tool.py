@@ -601,3 +601,40 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def set_pane_fields(doc: dict, name: str, *, translate=None, size=None,
+                     visible: bool | None = None, origin: int | None = None,
+                     uvs: tuple[float, ...] | None = None, new_name: str | None = None) -> None:
+    """Update a BFLYT pane both in ``doc['panes']`` and its matching section in ``doc['raw_sections']``."""
+    pane_magics = PANE_MAGICS
+    sections = [s for s in doc["raw_sections"] if s["magic"] in pane_magics]
+    assert len(sections) == len(doc["panes"]), "BFLYT pane/section count mismatch"
+    for pane, sec in zip(doc["panes"], sections):
+        if pane["name"] != name:
+            continue
+        payload = bytearray(bytes.fromhex(sec["payload_hex"]))
+        if translate is not None:
+            tx, ty, tz = float(translate[0]), float(translate[1]), float(translate[2])
+            pane["translate"] = [tx, ty, tz]
+            struct.pack_into("<3f", payload, 0x24, tx, ty, tz)
+        if size is not None:
+            sx, sy = float(size[0]), float(size[1])
+            pane["size"] = [sx, sy]
+            struct.pack_into("<2f", payload, 0x44, sx, sy)
+        if visible is not None:
+            payload[0] = (payload[0] | 1) if visible else (payload[0] & ~1)
+        if origin is not None:
+            payload[1] = origin & 0xFF
+        if new_name is not None:
+            raw_nm = new_name.encode("ascii")
+            assert 1 <= len(raw_nm) <= 23
+            payload[0x04:0x1C] = raw_nm.ljust(24, b"\0")
+            pane["name"] = new_name
+        if uvs is not None:
+            assert sec["magic"] == "pic1" and len(uvs) == 8
+            # UV coordinate array sits in the last 32 bytes of a 1-texcoord pic1 payload
+            struct.pack_into("<8f", payload, len(payload) - 32, *(float(v) for v in uvs))
+        sec["payload_hex"] = payload.hex()
+        return
+    raise KeyError(f"pane {name!r} not found in BFLYT")

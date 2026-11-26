@@ -557,6 +557,29 @@ def retail_base(path: Path, data: bytes) -> bytes | None:
     return None if base == data else base
 
 
+def struct_string_refs(data: bytes) -> set[int]:
+    """Offsets of every string a field of the decoded object graph points at (tools/bxon_struct)."""
+    try:
+        from tools.bxon_struct import StructDecoder
+        tree = StructDecoder(data).decode()
+    except Exception:
+        return set()
+    out: set[int] = set()
+    stack = [tree.get("root")]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if "$string" in node and "$offset" in node:
+                try:
+                    out.add(int(str(node["$offset"]), 16))
+                except ValueError:
+                    pass
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return out
+
+
 def replaced_strings(data: bytes, base: bytes, strings, found) -> set[int]:
     """Strings a patch replaced: unchanged bytes, but a word that pointed at them in the retail
     file no longer does (the patch repointed it to its new text). What still points there is not
@@ -585,6 +608,10 @@ def extract_entries(data: bytes, kind: str, base: bytes | None = None) -> list[E
     found = _walk_for_kind(data, kind)
     pointed = pointer_sources(data)
     replaced = replaced_strings(data, base, bxon.strings, found) if base is not None else set()
+    if replaced:
+        # a string the patch repointed one field away from can still be used by another field
+        # (church_msg row 45: column 0 still shows the night greeting); keep what the table uses
+        replaced -= struct_string_refs(data)
 
     entries: list[Entry] = []
     for s in bxon.strings:

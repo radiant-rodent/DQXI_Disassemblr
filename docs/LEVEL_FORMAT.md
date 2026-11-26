@@ -281,3 +281,36 @@ Clone with its own content: `level3d/<name>.pack` and `level2d/<name>.pack` use 
 `tools/model_patch.apply_positions` on `b002_105a.bch` with every vertex's x multiplied by 1.8 (3,197 vertices, 27 meshes from the exported OBJ), written into the cloned slot `b002_106a` (`new_map.clone` then `patch_asset.rebuild_pack` on the renamed member) and entered through the church exit to map 114: the room is visibly wider, doorway, rugs and bed stretched (`out/emu/probe/take_45730`). So a cloned level's background model can be reshaped in the game today with same-count vertex edits (move / scale / reshape an existing room). Collision (`_chit.rcb`, `tools/rcb_tool.py`) must be edited to match. **Not yet:** more vertices than the original (a real BCH writer, task `CL3_model_import`), new materials / textures.
 
 Note (new_map): `tools/new_map.py` now renames members through `tools/pack.py` (a fresh layout with new entry names and FNV-1 64 hashes), so compressed (PACA) background packs such as the church's work too; checked by parsing the output and in the emulator (cloned house in `b002_106a`, no crash). A drop-down inside an egui menu closes the menu, which was found by clicking in the real app, so the clone action lives in a window.
+
+
+## The `+0x1B8` "triggers" are arrival points (locators), 2026-11-21
+
+The 48-byte `+0x1B8` records (3D) and the 36-byte `+0xC0` records (2D, locator byte at +0x19, byte +0x18 = 0/2/4/6, probably the facing)
+are **arrival points**: the low byte of the 3D id word (+0x28, `0x01nn`) is the locator number that exits use. Over all exported levels, of the
+643 exits with a locator >= 4, the destination level has a record with that number 622 times (a random level: 42). The 3D and 2D records of a
+level carry the same numbers (b001_101a: 0x00, 0x03, 0x02, 0x84, 0x1A..0x1D, 0x65). They run no script. Data check only, not emulator-tested.
+
+`TrgEvent(type)` (types 0..31 per area) is fired by event volumes whose record is still unknown: no field of these records holds those numbers.
+
+Script links in the editor: `python tools/script_links.py` writes `game_assets/maps/script_links.json`: each level's script packs (the area
+pack, its `c` pack, and any pack that compares a map id with this level's), their entry points with the line of each `type == N` branch, the
+`TrgRCommand` type of every gimmick (by object kind; `+0x240` records by family / kind byte), and the exits that arrive at each locator. The
+Inspector (3D and 2D) shows **Level scripts** with nothing selected, **Runs script** on gimmicks (area `TrgRCommand` branch, `common.TrgRCommand`,
+the `RCommand_*` handler) and exits (`TrgMapJumpEvent`, `base.MapJumpEvent`), and **Arrival point** on locators.
+
+## Map type (level category) and chest facing (data check, 2026-11-22)
+
+* `syscmn/level_map` row byte **+6** = map type, a row of `gamecmn/level_mapType` (`MapTypeCommonParam`, 12 rows of 38 bytes).
+  Seen per type: 0 town outdoors, 1/2 interiors (b004_001a, the palace courtyard, is type 1), 3/4 dungeons, 5 open-air dungeons
+  (Eerie Eyrie, Hekswood, Mount Huji), 6/7 field areas, 8 camps (`f###_3xx`), 9/10 `t###` maps, 11 `w###`, 255 unused.
+  The names are ours. `level_mapType` byte **+23** is 1 exactly on types 3, 4, 5, 6, 7, 11 (where monsters appear) and 0 on towns,
+  interiors, camps: read as "encounters on". Inferred from the data only. The Level Editor shows the type as a tag (`viewer_rs/src/ui/panels/level_kind.rs`).
+* Treasure chests (`+0x230`, 100 bytes): rotation in radians at **+0x40/+0x44/+0x48**, right after the position at +0x34 (420 of 536 chests are not
+  at 0). The 108-byte `+0x240` gimmicks have it at **+0x54..+0x5C** (b014_104a pots at Y = pi/2). `tools/map_tool.py` exports both.
+* Which monsters spawn in a level: **traced, see [ENCOUNTERS.md](ENCOUNTERS.md)**. Container arrays +0x00 (88 B zones), +0x08 (136 B spawn points)
+  and +0x18 (60 B areas) name encount_table rows by their u32 id at row +0x5C. Earlier searches compared only the low u16.
+* **Room donor (data check, 2026-11-22):** `level_map` u16 at **+0x0E** (and +0x10) is the map id whose room/background a level shows
+  (0xFFFF = its own). Campsites `*_3xx` point at the shared camp rooms `x001_001a..013a` (f001_301a -> 988 = x001_001a), small rooms at
+  `x002_*`, story versions at their `a` level (b002_001c -> 108 = b002_001a). It agrees with all 263 sibling guesses and gives a room to 165
+  levels that had none. Not a pure room link everywhere: b005_112a has its own room but names b005_108a, so `tools/level_labels.py` keeps a
+  sibling with its own room first and uses the donor chain only after that.

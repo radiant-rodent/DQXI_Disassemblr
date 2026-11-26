@@ -64,6 +64,14 @@ pub struct Obj2D {
     pub destination_map: Option<i64>,
     pub locator: Option<i64>,
     pub group: i64,
+    /// level work id of the group (byte +0x0C of the group entry; scripts switch it with SetLevelWorkEnable)
+    pub work: i64,
+    /// party layout record (+0xE0): the party member's player id (1 Erik ... 7 Hendrik)
+    pub party_member: Option<i64>,
+    /// party layout prop (+0xF0): 2 forge, 4 horse
+    pub camp_prop: Option<i64>,
+    /// typed values written in place (monster zones: the encounter ids of their story lists)
+    pub props: Vec<super::editor::Prop>,
     pub array: String,
     pub index: i64,
     pub record_offset: String,
@@ -79,6 +87,8 @@ pub struct Obj2D {
     /// sparkly spots: row of fieldcmn/glitter_drop_param and the item of that row (None = random materials)
     pub glitter_row: Option<i64>,
     pub glitter_item: Option<i64>,
+    /// bookshelves: direct u16 item id (recipe book; 65535 = none)
+    pub book_item: Option<i64>,
     /// removed in the editor (retail records only; new ones are simply dropped)
     pub deleted: bool,
     /// a new record: the retail record it is a copy of
@@ -94,6 +104,8 @@ impl Obj2D {
             "h" => self.h as i64,
             "entity_id" => self.entity_id.unwrap_or(0),
             "drop_row" => self.drop_row.unwrap_or(0xFFFF),
+            "glitter_row" => self.glitter_row.unwrap_or(0),
+            "book_item" => self.book_item.unwrap_or(0xFFFF),
             _ => 0,
         }
     }
@@ -107,6 +119,8 @@ impl Obj2D {
             "h" => self.h = value.max(1) as f32,
             "entity_id" => self.entity_id = Some(value),
             "drop_row" => self.drop_row = Some(value),
+            "glitter_row" => self.glitter_row = Some(value),
+            "book_item" => self.book_item = Some(value),
             _ => {}
         }
     }
@@ -115,11 +129,12 @@ impl Obj2D {
         serde_json::json!({
             "kind": self.kind, "x": self.x as i64, "y": self.y as i64, "w": self.w as i64, "h": self.h as i64,
             "entity_id": self.entity_id, "facing": self.facing, "destination_map": self.destination_map, "locator": self.locator,
-            "group": self.group, "array": self.array, "index": self.index, "record_offset": self.record_offset,
+            "group": self.group, "work": self.work, "party_member": self.party_member, "camp_prop": self.camp_prop,
+            "props": self.props, "array": self.array, "index": self.index, "record_offset": self.record_offset,
             "fields": self.fields.iter().map(|(n, o)| (n.clone(), *o)).collect::<std::collections::BTreeMap<_, _>>(),
             "deleted": self.deleted, "new_from": self.new_from,
             "label": self.label, "sprite": self.sprite, "drop_row": self.drop_row,
-            "glitter_row": self.glitter_row, "glitter_item": self.glitter_item,
+            "glitter_row": self.glitter_row, "glitter_item": self.glitter_item, "book_item": self.book_item,
         })
     }
 }
@@ -144,12 +159,15 @@ pub struct View2D {
     map_key: String,
     sprites: HashMap<String, Option<egui::TextureHandle>>,
     sprite_table: Option<HashMap<i32, Vec<String>>>,
+    /// sheet -> first animation frame [x, y, w, h] from the sprite's .bspa (sprites2d.json "frames")
+    sprite_frames: HashMap<String, [f32; 4]>,
     zoom: f32,
     pan: egui::Vec2,
     fit: bool,
     pub selected: Option<usize>,
     pub show_actors: bool,
     pub show_triggers: bool,
+    pub show_monsters: bool,
     pub show_points: bool,
     pub show_labels: bool,
     /// level group (container) filter: None = all
@@ -213,12 +231,14 @@ impl Default for View2D {
             map_key: String::new(),
             sprites: HashMap::new(),
             sprite_table: None,
+            sprite_frames: HashMap::new(),
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
             fit: true,
             selected: None,
             show_actors: true,
             show_triggers: true,
+            show_monsters: true,
             show_points: false,
             show_labels: false,
             group: None,
@@ -283,6 +303,10 @@ fn parse_objects(list: &serde_json::Value) -> Vec<Obj2D> {
                         destination_map: num(o, "destination_map"),
                         locator: num(o, "locator"),
                         group: num(o, "group").unwrap_or(0),
+                        work: num(o, "work").or_else(|| num(o, "group")).unwrap_or(0),
+                        party_member: num(o, "party_member"),
+                        camp_prop: num(o, "camp_prop"),
+                        props: o.get("props").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
                         array: o["array"].as_str().unwrap_or("").to_string(),
                         index: num(o, "index").unwrap_or(0),
                         record_offset: o["record_offset"].as_str().unwrap_or("").to_string(),
@@ -296,6 +320,7 @@ fn parse_objects(list: &serde_json::Value) -> Vec<Obj2D> {
                         drop_row: num(o, "drop_row"),
                         glitter_row: num(o, "glitter_row"),
                         glitter_item: num(o, "glitter_item"),
+                        book_item: num(o, "book_item"),
                         deleted: o["deleted"].as_bool().unwrap_or(false),
                         new_from: o["new_from"].as_str().map(str::to_owned),
                     }
@@ -341,10 +366,16 @@ fn gimmick_text(o: &Obj2D) -> String {
         return crate::ui::panels::editor::drop_contents(row).unwrap_or_else(|| format!("drop row {row}"));
     }
     if let Some(row) = o.glitter_row {
+        if let Some(s) = crate::ui::panels::loot_ui::describe_glitter_row(row) {
+            return s;
+        }
         return match o.glitter_item {
             Some(item) => format!("{} (glitter row {row})", crate::ui::panels::editor::item_name(item as u32)),
             None => format!("random materials of the area (glitter row {row})"),
         };
+    }
+    if let Some(item) = o.book_item {
+        return crate::ui::panels::loot_ui::describe_book_item(item);
     }
     String::new()
 }
@@ -372,6 +403,39 @@ fn load_sprite_table(root: &Path) -> HashMap<i32, Vec<String>> {
         .unwrap_or_default()
 }
 
+fn load_sprite_frames(root: &Path) -> HashMap<String, [f32; 4]> {
+    std::fs::read_to_string(root.join("game_assets/maps/sprites2d.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("frames").and_then(|o| o.as_object()).cloned())
+        .map(|o| {
+            o.into_iter()
+                .filter_map(|(k, v)| {
+                    let a = v.as_array()?;
+                    let n = |i: usize| a.get(i).and_then(|x| x.as_f64()).map(|x| x as f32);
+                    Some((k, [n(0)?, n(1)?, n(2)?, n(3)?]))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The game's first frame of a sheet (from its .bspa) as (UV rect, frame size), else the size guess `fallback`.
+fn sheet_frame(
+    frames: &HashMap<String, [f32; 4]>,
+    name: &str,
+    size: [usize; 2],
+    fallback: fn([usize; 2]) -> (egui::Rect, egui::Vec2),
+) -> (egui::Rect, egui::Vec2) {
+    let (w, h) = (size[0] as f32, size[1] as f32);
+    match frames.get(name) {
+        Some(&[x, y, fw, fh]) if w > 0.0 && h > 0.0 => {
+            (egui::Rect::from_min_max(egui::pos2(x / w, y / h), egui::pos2((x + fw) / w, (y + fh) / h)), egui::vec2(fw, fh))
+        }
+        _ => fallback(size),
+    }
+}
+
 fn load_texture(ctx: &egui::Context, path: &Path, key: &str) -> Option<egui::TextureHandle> {
     let image = crate::utils::decode_image(path, None).ok()?;
     // pixel art: no smoothing
@@ -394,11 +458,17 @@ fn first_frame(size: [usize; 2]) -> (egui::Rect, egui::Vec2) {
 }
 
 impl View2D {
+    /// Level of the open 2D document and the selected object (for the Inspector's script links).
+    pub fn picked(&self) -> Option<(String, Option<Obj2D>)> {
+        let doc = self.doc.as_ref()?;
+        Some((doc.level.clone(), self.selected.and_then(|i| doc.objects.get(i)).cloned()))
+    }
+
     pub fn has_data(root: &Path, level: &str) -> bool {
         root.join("game_assets/maps").join(level).join("scene2d.json").is_file()
     }
 
-    fn ensure(&mut self, ctx: &egui::Context, root: &Path, level: &str) {
+    pub(crate) fn ensure(&mut self, ctx: &egui::Context, root: &Path, level: &str) {
         if self.loaded_for != level {
             self.loaded_for = level.to_string();
             let (doc, grids) = match load_doc(root, level) {
@@ -469,6 +539,7 @@ impl View2D {
         }
         if self.sprite_table.is_none() {
             self.sprite_table = Some(load_sprite_table(root));
+            self.sprite_frames = load_sprite_frames(root);
         }
         let Some(doc) = &self.doc else { return };
         let Some(bg) = &doc.background else {
@@ -654,7 +725,9 @@ impl View2D {
     fn is_changed(&self, o: &Obj2D) -> bool {
         match self.original_of(o) {
             None => o.new_from.is_some(),
-            Some(r) => o.deleted || o.fields.iter().any(|(n, _)| o.get(n) != r.get(n)),
+            Some(r) => {
+                o.deleted || o.fields.iter().any(|(n, _)| o.get(n) != r.get(n)) || o.props.iter().zip(&r.props).any(|(a, b)| a.value != b.value)
+            }
         }
     }
 
@@ -681,6 +754,12 @@ impl View2D {
             for (name, rel) in &o.fields {
                 if o.get(name) != r.get(name) {
                     edits.push(serde_json::json!({"offset": format!("0x{:X}", hex(&o.record_offset) + *rel as i64), "value": o.get(name), "field": name}));
+                }
+            }
+            // typed values (monster zone encounter ids): absolute file offsets
+            for (p, q) in o.props.iter().zip(&r.props) {
+                if p.value != q.value {
+                    edits.push(serde_json::json!({"offset": p.offset, "value": p.value, "type": p.ty, "field": p.name}));
                 }
             }
         }
@@ -723,11 +802,21 @@ impl View2D {
         }))
     }
 
+    /// Party layouts are alternatives (a camp picks one at random), so "All groups" shows only the first one.
+    fn hidden_layout(&self, o: &Obj2D) -> bool {
+        if self.group.is_some() || (o.party_member.is_none() && o.camp_prop.is_none()) {
+            return false;
+        }
+        let first = self.doc.as_ref().and_then(|d| d.objects.iter().filter(|c| c.party_member.is_some()).map(|c| c.work).min());
+        first.is_some_and(|w| w != o.work)
+    }
+
     fn visible(&self, o: &Obj2D) -> bool {
-        if o.deleted || self.group.is_some_and(|g| g != o.group) || !o.has_position {
+        if o.deleted || self.group.is_some_and(|g| g != o.group) || !o.has_position || self.hidden_layout(o) {
             return false;
         }
         match o.kind.as_str() {
+            "monster_zone" => self.show_monsters,
             "actor" => self.show_actors,
             "gimmick" => self.show_gimmicks,
             "trigger" => self.show_triggers,
@@ -738,96 +827,14 @@ impl View2D {
 }
 
 impl View2D {
-    /// Options of the Tiles tool (second bar).
-    fn tile_bar(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        let Some(map) = self.tiles.as_mut() else { return };
-        self.layer = self.layer.min(map.layers.len().saturating_sub(1));
-        let before = self.layer;
-        let base = map.layers.get(self.layer).is_some_and(|l| l.base);
-        let mut redraw = false;
-        let mut copy = false;
-        let mut clear = false;
-        let mut revert = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(theme::faint_label("Layer"));
-            egui::ComboBox::from_id_salt("layer2d").selected_text(map.layer_name(self.layer)).show_ui(ui, |ui| {
-                for i in 0..map.layers.len() {
-                    ui.selectable_value(&mut self.layer, i, map.layer_name(i));
-                }
-            });
-            let mut solo = map.solo.is_some();
-            if ui.checkbox(&mut solo, "Only this layer").on_hover_text("Hide the other layers to see what is on this one").changed() || (solo && before != self.layer) {
-                map.solo = solo.then_some(self.layer);
-                redraw = true;
-            }
-            ui.separator();
-            for (tool, label, tip) in [
-                (TileTool::Paint, "Paint", "Drag to paint with the brush tile (or the copied block). Alt+click picks the tile under the pointer."),
-                (TileTool::Erase, "Erase", "Drag to clear cells (overlay: empty; first ground layer: the plain ground tile)"),
-                (TileTool::Pick, "Pick", "Click a cell to make its tile the brush"),
-                (TileTool::Select, "Select / Move", "Drag a rectangle of cells; drag inside it to move those tiles; Delete clears them"),
-            ] {
-                ui.selectable_value(&mut self.tile_tool, tool, label).on_hover_text(tip);
-            }
-            ui.separator();
-            ui.label(theme::faint_label("Brush"));
-            let (r, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
-            ui.painter().rect_filled(r, 2.0, egui::Color32::from_gray(30));
-            match self.stamp.1.first() {
-                Some(c) if *c != EMPTY => paint_chip(ui.painter(), map, *c, self.stamp_base, r.shrink(1.0), egui::Color32::WHITE),
-                _ => {}
-            }
-            let rows = self.stamp.1.len() / self.stamp.0.max(1);
-            ui.label(theme::mono(if self.stamp.1.len() == 1 {
-                match self.stamp.1[0] {
-                    EMPTY => "empty".to_string(),
-                    c => format!("chip {c}"),
-                }
-            } else {
-                format!("block {} x {rows}", self.stamp.0)
-            }));
-            if self.stamp_base != base {
-                ui.label(egui::RichText::new(if base { "brush is an overlay tile: pick a ground tile" } else { "brush is a ground tile: pick an overlay tile" }).color(theme::WARN).size(11.0));
-            }
-            ui.toggle_value(&mut self.palette_open, "Palette").on_hover_text("Every tile of this layer's sheet; click one to paint with it");
-            ui.checkbox(&mut self.show_grid, "Grid");
-            if let Some(sel) = self.sel {
-                ui.separator();
-                ui.label(theme::faint_label(format!("selection {} x {}", sel[2], sel[3])));
-                copy = ui.button("Copy to brush").on_hover_text("Paint copies of the selected block").clicked();
-                clear = ui.button("Clear").on_hover_text("Delete key").clicked();
-                if ui.button("Deselect").on_hover_text("Esc").clicked() {
-                    self.sel = None;
-                }
-            }
-            let n = map.change_count();
-            if n > 0 {
-                ui.separator();
-                ui.label(egui::RichText::new(format!("{n} tile(s) changed")).color(theme::ACCENT).size(11.0));
-                revert = ui.button("Revert tiles").on_hover_text("Back to the game's tiles (can be undone)").clicked();
-            }
-        });
-        if redraw {
-            map.redraw(&ctx);
-        }
-        if copy {
-            self.copy_selection();
-        }
-        if clear {
-            self.clear_selection();
-        }
-        if revert {
-            if let Some(map) = self.tiles.as_mut() {
-                let list: Vec<(usize, u16, u16)> = map.changed().into_iter().map(|(i, v)| (i, v, map.original[i])).collect();
-                for (i, _, orig) in &list {
-                    map.set_index(*i, *orig);
-                }
-                self.undo.push(Step::Tiles(list));
-                self.redo.clear();
-                self.edited = true;
-            }
-        }
+    pub(crate) fn has_tile_selection(&self) -> bool {
+        self.sel.is_some()
+    }
+
+    fn has_editable_selection(&self) -> bool {
+        self.selected
+            .and_then(|i| self.doc.as_ref().and_then(|d| d.objects.get(i)))
+            .is_some_and(|o| Self::editable(o) && !o.deleted)
     }
 
     fn copy_selection(&mut self) {
@@ -856,54 +863,408 @@ impl View2D {
         self.commit_strokes();
     }
 
-    /// Options of the Collision tool (second bar).
-    fn coll_bar(&mut self, ui: &mut egui::Ui) {
-        let mut revert = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(theme::faint_label("Paint"));
-            ui.selectable_value(&mut self.coll_value, BLOCKED, "Blocked").on_hover_text("The player cannot enter the cell");
-            ui.selectable_value(&mut self.coll_value, 0, "Walkable");
-            ui.label(theme::faint_label("flags"));
-            ui.add(egui::DragValue::new(&mut self.coll_value).range(0..=255).speed(0.2))
-                .on_hover_text("The cell's flag byte: 1 = blocked. The game also uses 2, 4, 8, 16, 32, 64 and 128 (stairs, counters and the like; not decoded yet); paint such a value to copy a mark the level already has.");
-            if self.grids.len() > 1 {
-                ui.separator();
-                let text = self.coll_grid.map(|g| format!("Grid {g}")).unwrap_or_else(|| "Grid under the pointer".into());
-                egui::ComboBox::from_id_salt("grid2d").selected_text(text).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.coll_grid, None, "Grid under the pointer");
-                    for (i, g) in self.grids.iter().enumerate() {
-                        ui.selectable_value(&mut self.coll_grid, Some(i), format!("Grid {i}: {} x {} at ({}, {})", g.w, g.h, g.x, g.y));
-                    }
-                })
-                .response
-                .on_hover_text("A level with stairs, bridges or several floors has several walk grids; pick one to paint only into it");
+    fn revert_tiles(&mut self) {
+        if let Some(map) = self.tiles.as_mut() {
+            let list: Vec<(usize, u16, u16)> = map.changed().into_iter().map(|(i, v)| (i, v, map.original[i])).collect();
+            for (i, _, orig) in &list {
+                map.set_index(*i, *orig);
             }
-            let n = self.cell_changes();
-            if n > 0 {
-                ui.separator();
-                ui.label(egui::RichText::new(format!("{n} cell(s) changed")).color(theme::ACCENT).size(11.0));
-                revert = ui.button("Revert collision").on_hover_text("Back to the game's grid (can be undone)").clicked();
-            }
-            ui.label(theme::faint_label("red = blocked \u{b7} other colours = other marks \u{b7} drag to paint \u{b7} right-drag pans"));
-        });
-        if revert {
-            let mut list = Vec::new();
-            for (gi, g) in self.grids.iter_mut().enumerate() {
-                for cell in 0..g.flags.len() {
-                    let orig = g.original[cell];
-                    if let Some((c, old, new)) = g.set(cell, orig) {
-                        list.push((gi, c, old, new));
-                    }
-                }
-            }
-            if !list.is_empty() {
-                self.undo.push(Step::Cells(list));
-                self.redo.clear();
-                self.edited = true;
-            }
+            self.undo.push(Step::Tiles(list));
+            self.redo.clear();
+            self.edited = true;
         }
     }
 
+    fn revert_collision(&mut self) {
+        let mut list = Vec::new();
+        for (gi, g) in self.grids.iter_mut().enumerate() {
+            for cell in 0..g.flags.len() {
+                let orig = g.original[cell];
+                if let Some((c, old, new)) = g.set(cell, orig) {
+                    list.push((gi, c, old, new));
+                }
+            }
+        }
+        if !list.is_empty() {
+            self.undo.push(Step::Cells(list));
+            self.redo.clear();
+            self.edited = true;
+        }
+    }
+
+    /// Floating vertical tool rail on the left edge of the 2D canvas (Tiles mode).
+    /// Returns the occupied screen rect so canvas input never leaks through it.
+    fn tile_tool_rail(&mut self, ctx: &egui::Context, pos: egui::Pos2) -> Option<egui::Rect> {
+        if self.tool != Tool2D::Tiles || self.tiles.is_none() {
+            return None;
+        }
+        use crate::ui::icons::{self, Icon};
+        let area = egui::Area::new(egui::Id::unique("editor2d_tile_rail"))
+            .fixed_pos(pos)
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL.gamma_multiply(0.95))
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_LIGHT))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let sz = egui::vec2(28.0, 28.0);
+                        for (tool, icon, tip) in [
+                            (TileTool::Paint, Icon::Brush, "Paint  (B)\nDrag to paint with the brush tile. Alt+click picks a tile."),
+                            (TileTool::Erase, Icon::Eraser, "Erase  (E)\nDrag to clear cells (overlay: empty; ground: plain ground)"),
+                            (TileTool::Pick, Icon::Eyedropper, "Pick  (I)\nClick a cell to make its tile the brush (or Alt+click anytime)"),
+                            (TileTool::Select, Icon::Marquee, "Select / Move  (M)\nDrag a rectangle of cells; drag inside to move; Ctrl+C copies to brush; Delete clears"),
+                        ] {
+                            if icons::icon_button_sized(ui, icon, sz, self.tile_tool == tool, true, None, tip).clicked() {
+                                self.tile_tool = tool;
+                            }
+                        }
+                        icons::hsep(ui);
+                        if icons::icon_button_sized(ui, Icon::Grid, sz, self.show_grid, true, None, "Tile grid  (G)").clicked() {
+                            self.show_grid = !self.show_grid;
+                        }
+                        if icons::icon_button_sized(ui, Icon::Palette, sz, self.palette_open, true, None, "Tile palette  (P)\nShow every tile on this layer's sheet").clicked() {
+                            self.palette_open = !self.palette_open;
+                        }
+                    });
+            });
+        Some(area.response.rect)
+    }
+}
+
+/// Center-left section of the unified level-editor toolbar when in 2D mode.
+pub(crate) fn toolbar_center(app: &mut ViewerApp, ui: &mut egui::Ui, compact: bool) {
+    use crate::ui::icons::{self, Icon};
+    let view = &mut app.panels.editor.view2d;
+    let (times, groups): (Vec<String>, Vec<i64>) = match view.doc.as_ref() {
+        Some(doc) => {
+            let mut g: Vec<i64> = doc.objects.iter().map(|o| o.group).collect();
+            g.sort();
+            g.dedup();
+            (doc.times.clone(), g)
+        }
+        None => {
+            ui.label(theme::faint_label("No 2D data for this level"));
+            return;
+        }
+    };
+    let has_tiles = view.tiles.is_some();
+    let has_grids = !view.grids.is_empty();
+    if (view.tool == Tool2D::Tiles && !has_tiles) || (view.tool == Tool2D::Collision && !has_grids) {
+        view.tool = Tool2D::Objects;
+    }
+
+    // Domain switcher: Objects | Tiles | Collision
+    if let Some(i) = icons::segmented(
+        ui,
+        &[
+            ("Objects", view.tool == Tool2D::Objects, true, "Objects  (1)\nSelect, move, duplicate and delete actors, chests, pots, doors, triggers"),
+            (
+                "Tiles",
+                view.tool == Tool2D::Tiles,
+                has_tiles,
+                if has_tiles {
+                    "Tiles  (2)\nPaint, pick, select and move the map's tiles, layer by layer"
+                } else {
+                    "No tile data for this map (python tools/map2d.py export)"
+                },
+            ),
+            (
+                "Collision",
+                view.tool == Tool2D::Collision,
+                has_grids,
+                if has_grids {
+                    "Collision  (3)\nPaint where the player can walk (the level's walk grid)"
+                } else {
+                    "This level has no walk grid (leveldmap.bxon)"
+                },
+            ),
+        ],
+    ) {
+        view.tool = match i {
+            0 => Tool2D::Objects,
+            1 => Tool2D::Tiles,
+            _ => Tool2D::Collision,
+        };
+    }
+
+    icons::vsep(ui);
+
+    match view.tool {
+        Tool2D::Objects => {
+            let can_edit = view.has_editable_selection();
+            if icons::icon_button(ui, Icon::Duplicate, false, can_edit, "Duplicate selected  (Ctrl+D)").clicked() {
+                view.duplicate_selected();
+            }
+            if icons::icon_button(ui, Icon::Delete, false, can_edit, "Delete selected  (Delete)").clicked() {
+                view.delete_selected();
+            }
+            if groups.len() > 1 || times.len() > 1 {
+                icons::vsep(ui);
+            }
+            if groups.len() > 1 {
+                let works: HashMap<i64, i64> = view.doc.as_ref().map(|d| d.objects.iter().map(|o| (o.group, o.work)).collect()).unwrap_or_default();
+                let party: std::collections::HashSet<i64> = view
+                    .doc
+                    .as_ref()
+                    .map(|d| d.objects.iter().filter(|o| o.party_member.is_some()).map(|o| o.group).collect())
+                    .unwrap_or_default();
+                let group_name = |g: i64| -> String {
+                    let w = works.get(&g).copied().unwrap_or(g);
+                    if party.contains(&g) { format!("Group {g} \u{b7} work {w} \u{b7} party layout") } else { format!("Group {g} \u{b7} work {w}") }
+                };
+                let text = view.group.map(|g| format!("Group {g}")).unwrap_or_else(|| "All groups".into());
+                egui::ComboBox::from_id_salt("group2d_bar")
+                    .selected_text(text)
+                    .width(if compact { 76.0 } else { 96.0 })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut view.group, None, "All groups");
+                        for g in &groups {
+                            ui.selectable_value(&mut view.group, Some(*g), group_name(*g));
+                        }
+                    })
+                    .response
+                    .on_hover_text("Filter level2d groups. Each group is a level work that the area script switches on or off (SetLevelWorkEnable) by story state. Party layouts are alternatives: a camp picks one at random, so All groups shows only the first.");
+            }
+            if times.len() > 1 {
+                egui::ComboBox::from_id_salt("time2d_bar")
+                    .selected_text(view.time.clone())
+                    .width(if compact { 68.0 } else { 86.0 })
+                    .show_ui(ui, |ui| {
+                        for t in &times {
+                            ui.selectable_value(&mut view.time, t.clone(), t);
+                        }
+                    });
+            }
+        }
+        Tool2D::Tiles => {
+            let ctx = ui.ctx().clone();
+            let mut redraw = false;
+            let mut copy = false;
+            let mut clear = false;
+            let mut revert = false;
+            if let Some(map) = view.tiles.as_mut() {
+                view.layer = view.layer.min(map.layers.len().saturating_sub(1));
+                let before = view.layer;
+                let base = map.layers.get(view.layer).is_some_and(|l| l.base);
+                egui::ComboBox::from_id_salt("layer2d")
+                    .selected_text(map.layer_name(view.layer))
+                    .width(if compact { 92.0 } else { 126.0 })
+                    .show_ui(ui, |ui| {
+                        for i in 0..map.layers.len() {
+                            ui.selectable_value(&mut view.layer, i, map.layer_name(i));
+                        }
+                    })
+                    .response
+                    .on_hover_text("Active tile layer  ([ / ] to cycle)");
+                let solo_on = map.solo.is_some();
+                if icons::icon_button(ui, Icon::Solo, solo_on, true, "Only this layer  (S)\nHide other layers to inspect this one").clicked() {
+                    map.solo = if solo_on { None } else { Some(view.layer) };
+                    redraw = true;
+                } else if solo_on && before != view.layer {
+                    map.solo = Some(view.layer);
+                    redraw = true;
+                }
+
+                icons::vsep(ui);
+
+                // Clickable brush preview chip + label -> opens/toggles tile palette
+                let rows = view.stamp.1.len() / view.stamp.0.max(1);
+                let chip_text = if view.stamp.1.len() == 1 {
+                    match view.stamp.1[0] {
+                        EMPTY => "empty".to_string(),
+                        c => format!("chip {c}"),
+                    }
+                } else {
+                    format!("{}×{}", view.stamp.0, rows)
+                };
+                let brush_tip = format!("Current brush ({chip_text}) — click to toggle Tile Palette  (P)");
+                let brush_resp = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (r, r_resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                        ui.painter().rect_filled(r, 2.5, egui::Color32::from_gray(28));
+                        if let Some(&c) = view.stamp.1.first().filter(|&&c| c != EMPTY) {
+                            paint_chip(ui.painter(), map, c, view.stamp_base, r.shrink(1.0), egui::Color32::WHITE);
+                        }
+                        let stroke_col = if view.palette_open { theme::ACCENT } else { theme::BORDER_LIGHT };
+                        ui.painter().rect_stroke(r, 2.5, egui::Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
+                        if compact {
+                            r_resp
+                        } else {
+                            let lbl = ui.add(egui::Label::new(theme::mono(&chip_text)).sense(egui::Sense::click()));
+                            r_resp.union(lbl)
+                        }
+                    })
+                    .inner
+                    .on_hover_text(brush_tip);
+                if brush_resp.clicked() {
+                    view.palette_open = !view.palette_open;
+                }
+                if view.stamp_base != base {
+                    ui.label(
+                        egui::RichText::new(if base { "pick ground" } else { "pick overlay" })
+                            .color(theme::WARN)
+                            .size(11.0),
+                    )
+                    .on_hover_text(if base {
+                        "Brush is an overlay tile; pick a ground tile for this layer"
+                    } else {
+                        "Brush is a ground tile; pick an overlay tile for this layer"
+                    });
+                }
+
+                // Contextual tile selection actions
+                if let Some(sel) = view.sel {
+                    icons::vsep(ui);
+                    ui.label(theme::faint_label(format!("{}×{}", sel[2], sel[3])));
+                    if ui.small_button("Copy").on_hover_text("Copy selection to brush  (Ctrl+C)").clicked() {
+                        copy = true;
+                    }
+                    if ui.small_button("Clear").on_hover_text("Clear selected cells  (Delete)").clicked() {
+                        clear = true;
+                    }
+                    if ui.small_button("\u{00d7}").on_hover_text("Deselect  (Esc)").clicked() {
+                        view.sel = None;
+                    }
+                }
+
+                let n = map.change_count();
+                if n > 0 {
+                    icons::vsep(ui);
+                    ui.label(egui::RichText::new(format!("\u{25cf} {n}")).color(theme::ACCENT).size(11.5))
+                        .on_hover_text(format!("{n} tile(s) modified"));
+                    if ui.small_button("Revert").on_hover_text("Revert all tile edits (can be undone)").clicked() {
+                        revert = true;
+                    }
+                }
+                if redraw {
+                    map.redraw(&ctx);
+                }
+            }
+            if copy {
+                view.copy_selection();
+            }
+            if clear {
+                view.clear_selection();
+            }
+            if revert {
+                view.revert_tiles();
+            }
+        }
+        Tool2D::Collision => {
+            if let Some(i) = icons::segmented(
+                ui,
+                &[
+                    ("Blocked", view.coll_value == BLOCKED, true, "Paint blocked cells  (B)"),
+                    ("Walkable", view.coll_value == 0, true, "Paint walkable cells  (E)"),
+                ],
+            ) {
+                view.coll_value = if i == 0 { BLOCKED } else { 0 };
+            }
+            ui.add(egui::DragValue::new(&mut view.coll_value).range(0..=255).speed(0.2).prefix("flag "))
+                .on_hover_text("Cell flag byte: 1 = blocked, 0 = walkable. Higher bits (2..128) are stairs, counters, etc.");
+            if view.grids.len() > 1 {
+                let text = view.coll_grid.map(|g| format!("Grid {g}")).unwrap_or_else(|| "Auto grid".into());
+                egui::ComboBox::from_id_salt("grid2d")
+                    .selected_text(text)
+                    .width(90.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut view.coll_grid, None, "Auto (under pointer)");
+                        for (i, g) in view.grids.iter().enumerate() {
+                            ui.selectable_value(&mut view.coll_grid, Some(i), format!("Grid {i}: {}×{} at ({}, {})", g.w, g.h, g.x, g.y));
+                        }
+                    })
+                    .response
+                    .on_hover_text("Levels with stairs/bridges have multiple walk grids; pick one to isolate painting");
+            }
+            let n = view.cell_changes();
+            if n > 0 {
+                icons::vsep(ui);
+                ui.label(egui::RichText::new(format!("\u{25cf} {n}")).color(theme::ACCENT).size(11.5))
+                    .on_hover_text(format!("{n} collision cell(s) modified"));
+                if ui.small_button("Revert").on_hover_text("Revert all collision edits (can be undone)").clicked() {
+                    view.revert_collision();
+                }
+            }
+        }
+    }
+}
+
+/// Right-side 2D view controls (Overlays popover + Fit button) inside the unified top toolbar.
+pub(crate) fn toolbar_right(app: &mut ViewerApp, ui: &mut egui::Ui, compact: bool) {
+    use crate::ui::icons::{self, Icon};
+    let panel = &mut app.panels.editor;
+    let view = &mut panel.view2d;
+    let has_doc = view.doc.is_some();
+    if !has_doc {
+        return;
+    }
+    let has_tiles = view.tiles.is_some();
+    let has_grids = !view.grids.is_empty();
+    let counts = |k: &str| view.doc.as_ref().map(|d| d.objects.iter().filter(|o| o.kind == k).count()).unwrap_or(0);
+    let (n_actors, n_gimmicks, n_triggers, n_points) = (counts("actor"), counts("gimmick"), counts("trigger"), counts("point"));
+    let n_monsters = counts("monster_zone");
+
+    icons::icon_menu_button(
+        ui,
+        "overlays2d_menu",
+        Icon::Eye,
+        if compact { None } else { Some("View") },
+        "2D overlays & docks",
+        |ui| {
+        ui.horizontal(|ui| {
+            ui.label(theme::faint_label("OBJECTS"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("None").clicked() {
+                    panel.view2d.show_actors = false;
+                    panel.view2d.show_gimmicks = false;
+                    panel.view2d.show_triggers = false;
+                    panel.view2d.show_points = false;
+                }
+                if ui.small_button("All").clicked() {
+                    panel.view2d.show_actors = true;
+                    panel.view2d.show_gimmicks = true;
+                    panel.view2d.show_triggers = true;
+                    panel.view2d.show_points = true;
+                }
+            });
+        });
+        ui.checkbox(&mut panel.view2d.show_actors, format!("Actors ({n_actors})"));
+        ui.checkbox(&mut panel.view2d.show_gimmicks, format!("Interactables ({n_gimmicks})"))
+            .on_hover_text("Chests, pots, drawers, wardrobes, doors, signboards, bookshelves, sparkly spots");
+        ui.checkbox(&mut panel.view2d.show_triggers, format!("Triggers ({n_triggers})"));
+        ui.checkbox(&mut panel.view2d.show_monsters, format!("Monster zones ({n_monsters})"))
+            .on_hover_text("Where random battles happen and which monster groups they draw from");
+        ui.checkbox(&mut panel.view2d.show_points, format!("Points ({n_points})"));
+        ui.separator();
+        ui.label(theme::faint_label("MAP"));
+        if has_grids {
+            ui.checkbox(&mut panel.view2d.show_collision, "Walk grid  (C)")
+                .on_hover_text("Show the walk grid: red = blocked");
+        }
+        ui.checkbox(&mut panel.view2d.show_labels, "Labels  (L)")
+            .on_hover_text("Actor ids and what each chest / pot / spot holds");
+        if has_tiles {
+            ui.checkbox(&mut panel.view2d.show_grid, "Tile grid  (G)");
+        }
+        ui.separator();
+        ui.label(theme::faint_label("DOCKS"));
+        ui.checkbox(&mut panel.show_scene_dock, "Scene dock");
+        ui.checkbox(&mut panel.show_inspector_dock, "Inspector dock");
+        ui.checkbox(&mut panel.swap_docks, "Swap dock sides");
+        ui.checkbox(&mut panel.float_scene, "Float Scene");
+        ui.checkbox(&mut panel.float_inspector, "Float Inspector");
+    });
+
+    if icons::icon_button(ui, Icon::Focus, false, true, "Fit map to view  (F)").clicked() {
+        panel.view2d.fit = true;
+    }
+}
+
+impl View2D {
     /// Floating palette: every tile the layer's sheet is used with.
     fn palette_window(&mut self, ctx: &egui::Context, at: egui::Pos2) {
         if !self.palette_open || self.tool != Tool2D::Tiles {
@@ -935,8 +1296,10 @@ impl View2D {
                 chips.len(),
                 if base { "ground (16 px)" } else { "overlay (8 px)" }
             )));
-            let cell = 34.0;
-            let cols = ((ui.available_width() / cell).floor() as usize).max(1);
+            let target = 34.0;
+            let avail_w = (ui.available_width() - 12.0).max(target);
+            let cols = ((avail_w / target).round() as usize).max(1);
+            let cell = avail_w / cols as f32;
             let rows = chips.len().div_ceil(cols);
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, cell, rows, |ui, range| {
@@ -999,17 +1362,22 @@ impl View2D {
                         .on_hover_text("Only the new tiles the map actually uses are written on save");
                 }
             });
-            let cell = if base { 34.0 } else { 22.0 };
+            let target = if base { 34.0 } else { 26.0 };
+            let avail_w = (ui.available_width() - 12.0).max(target);
+            let vis_cols = ((avail_w / target).round() as usize).max(1);
+            let cell = avail_w / vis_cols as f32;
+            let total = cols * rows;
+            let vis_rows = total.div_ceil(vis_cols);
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-            // rows as in the sheet, so neighbouring tiles stay together
-            egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, cell, rows, |ui, range| {
-                for r in range {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, cell, vis_rows, |ui, range| {
+                for vr in range {
                     ui.horizontal(|ui| {
-                        for c in 0..cols {
+                        let start = vr * vis_cols;
+                        let end = (start + vis_cols).min(total);
+                        for idx in start..end {
+                            let c = idx % cols;
+                            let r = idx / cols;
                             let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell, cell), egui::Sense::click());
-                            if !ui.is_rect_visible(rect) {
-                                continue;
-                            }
                             ui.painter().rect_filled(rect.shrink(0.5), 0.0, egui::Color32::from_gray(if resp.hovered() { 70 } else { 26 }));
                             paint_tile(ui.painter(), map, c as u8, r as u8, orientation, base, rect.shrink(1.0), egui::Color32::WHITE);
                             if resp.clicked() {
@@ -1167,15 +1535,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui, level: &str, region: i32) {
         });
         return;
     };
-    let times = doc.times.clone();
-    let groups: Vec<i64> = {
-        let mut g: Vec<i64> = doc.objects.iter().map(|o| o.group).collect();
-        g.sort();
-        g.dedup();
-        g
-    };
-    let counts = |k: &str| doc.objects.iter().filter(|o| o.kind == k).count();
-    let (n_actors, n_gimmicks, n_triggers, n_points, n_exits) = (counts("actor"), counts("gimmick"), counts("trigger"), counts("point"), counts("exit"));
+    let n_exits = doc.objects.iter().filter(|o| o.kind == "exit").count();
     let background = doc.background.clone();
     let (map_w, map_h) = (doc.width, doc.height);
     let has_tiles = view.tiles.is_some();
@@ -1184,80 +1544,9 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui, level: &str, region: i32) {
         view.tool = Tool2D::Objects;
     }
 
-    // view bar
-    egui::Frame::new().fill(theme::BG_RAISED).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("2D mode").strong().color(theme::ACCENT));
-            ui.separator();
-            ui.selectable_value(&mut view.tool, Tool2D::Objects, "Objects").on_hover_text("Select, move, duplicate and delete actors, chests, pots, doors, triggers ...");
-            ui.add_enabled_ui(has_tiles, |ui| {
-                ui.selectable_value(&mut view.tool, Tool2D::Tiles, "Tiles")
-                    .on_hover_text("Paint, pick, select and move the map's tiles, layer by layer")
-                    .on_disabled_hover_text("No tile data for this map. Run: python tools/map2d.py export");
-            });
-            ui.add_enabled_ui(has_grids, |ui| {
-                ui.selectable_value(&mut view.tool, Tool2D::Collision, "Collision")
-                    .on_hover_text("Paint where the player can walk (the level's walk grid)")
-                    .on_disabled_hover_text("This level has no walk grid (leveldmap.bxon), or run: python tools/map2d.py export");
-            });
-            ui.separator();
-            if times.len() > 1 {
-                egui::ComboBox::from_id_salt("time2d").selected_text(view.time.clone()).show_ui(ui, |ui| {
-                    for t in &times {
-                        ui.selectable_value(&mut view.time, t.clone(), t);
-                    }
-                });
-            }
-            ui.checkbox(&mut view.show_actors, format!("Actors ({n_actors})"));
-            ui.checkbox(&mut view.show_gimmicks, format!("Interactables ({n_gimmicks})")).on_hover_text("Chests, pots, drawers, wardrobes, doors, signboards, books and bookshelves, sparkly spots");
-            ui.checkbox(&mut view.show_triggers, format!("Triggers ({n_triggers})"));
-            ui.checkbox(&mut view.show_points, format!("Points ({n_points})"));
-            if has_grids {
-                ui.checkbox(&mut view.show_collision, "Collision").on_hover_text("Show the walk grid: red = blocked");
-            }
-            ui.checkbox(&mut view.show_labels, "Labels").on_hover_text("Actor ids and what each chest / pot / spot holds");
-            if groups.len() > 1 {
-                let text = view.group.map(|g| format!("Group {g}")).unwrap_or_else(|| "All groups".into());
-                egui::ComboBox::from_id_salt("group2d").selected_text(text).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut view.group, None, "All groups");
-                    for g in &groups {
-                        ui.selectable_value(&mut view.group, Some(*g), format!("Group {g}"));
-                    }
-                })
-                .response
-                .on_hover_text("level2d containers: the area script switches level groups on and off by story state, like the 3D level groups");
-            }
-            if ui.button("Fit").clicked() {
-                view.fit = true;
-            }
-            ui.separator();
-            if ui.add_enabled(view.can_undo(), egui::Button::new("Undo")).on_hover_text("Ctrl+Z").clicked() {
-                view.undo();
-            }
-            if ui.add_enabled(view.can_redo(), egui::Button::new("Redo")).on_hover_text("Ctrl+Y").clicked() {
-                view.redo();
-            }
-            let changes = view.change_count();
-            if changes > 0 {
-                ui.label(egui::RichText::new(format!("\u{25cf} {changes} 2D change(s)")).color(theme::ACCENT).size(11.0))
-                    .on_hover_text("Objects, tiles and collision cells. Saved with the level (Save / Save to mod in the toolbar)");
-            }
-            ui.label(theme::faint_label(format!("{:.0}%", view.zoom * 100.0)));
-            if n_exits > 0 {
-                ui.label(theme::faint_label(format!("{n_exits} exits (no position, see Inspector list)")));
-            }
-            if let Some(bg) = background.as_deref().filter(|b| *b != level) {
-                ui.label(theme::faint_label(format!("map of {bg}"))).on_hover_text("This level draws another level's 2D map: tile changes show in every level that shares it");
-            }
-        });
-        match view.tool {
-            Tool2D::Tiles => view.tile_bar(ui),
-            Tool2D::Collision => view.coll_bar(ui),
-            Tool2D::Objects => {}
-        }
-    });
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-    view.palette_window(&ctx, rect.left_top() + egui::vec2(12.0, 12.0));
+    let rail_rect = view.tile_tool_rail(&ctx, rect.left_top() + egui::vec2(10.0, 10.0));
+    view.palette_window(&ctx, rect.left_top() + egui::vec2(56.0, 10.0));
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, egui::Color32::from_gray(12));
     if map_w <= 0.0 {
@@ -1278,35 +1567,125 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui, level: &str, region: i32) {
         view.zoom = (rect.width() / frame.width()).min(rect.height() / frame.height()).clamp(0.1, 8.0);
         view.pan = (rect.center() - rect.min) - frame.center().to_vec2() * view.zoom;
     }
-    let objects_tool = view.tool == Tool2D::Objects;
-    // keys: Delete, Ctrl+D duplicate, Esc deselect (the 3D shortcuts are off while the 2D view is on)
+    // 2D editor shortcuts (the 3D shortcuts are off while the 2D view is on)
     if !ui.ctx().egui_wants_keyboard_input() {
-        let (del, dup, esc) = ui.input(|i| {
+        let (k1, k2, k3, f, g, l, c, b, e, i_key, m, p, s, lbr, rbr, copy, del, dup, esc) = ui.input(|i| {
+            let plain = !i.modifiers.command && !i.modifiers.alt;
             (
+                plain && i.key_pressed(egui::Key::Num1),
+                plain && i.key_pressed(egui::Key::Num2),
+                plain && i.key_pressed(egui::Key::Num3),
+                plain && i.key_pressed(egui::Key::F),
+                plain && i.key_pressed(egui::Key::G),
+                plain && i.key_pressed(egui::Key::L),
+                plain && i.key_pressed(egui::Key::C),
+                plain && i.key_pressed(egui::Key::B),
+                plain && i.key_pressed(egui::Key::E),
+                plain && i.key_pressed(egui::Key::I),
+                plain && i.key_pressed(egui::Key::M),
+                plain && i.key_pressed(egui::Key::P),
+                plain && i.key_pressed(egui::Key::S),
+                plain && i.key_pressed(egui::Key::OpenBracket),
+                plain && i.key_pressed(egui::Key::CloseBracket),
+                i.modifiers.command && i.key_pressed(egui::Key::C),
                 i.key_pressed(egui::Key::Delete),
                 i.modifiers.command && i.key_pressed(egui::Key::D),
                 i.key_pressed(egui::Key::Escape),
             )
         });
-        if objects_tool {
-            if del {
-                view.delete_selected();
+        if k1 {
+            view.tool = Tool2D::Objects;
+        }
+        if k2 && has_tiles {
+            view.tool = Tool2D::Tiles;
+        }
+        if k3 && has_grids {
+            view.tool = Tool2D::Collision;
+        }
+        if f {
+            view.fit = true;
+        }
+        if g && has_tiles {
+            view.show_grid = !view.show_grid;
+        }
+        if l {
+            view.show_labels = !view.show_labels;
+        }
+        if c && has_grids {
+            view.show_collision = !view.show_collision;
+        }
+        match view.tool {
+            Tool2D::Objects => {
+                if del {
+                    view.delete_selected();
+                }
+                if dup {
+                    view.duplicate_selected();
+                }
+                if esc {
+                    view.selected = None;
+                }
             }
-            if dup {
-                view.duplicate_selected();
+            Tool2D::Tiles => {
+                if b {
+                    view.tile_tool = TileTool::Paint;
+                }
+                if e {
+                    view.tile_tool = TileTool::Erase;
+                }
+                if i_key {
+                    view.tile_tool = TileTool::Pick;
+                }
+                if m {
+                    view.tile_tool = TileTool::Select;
+                }
+                if p {
+                    view.palette_open = !view.palette_open;
+                }
+                if s {
+                    if let Some(map) = view.tiles.as_mut() {
+                        map.solo = if map.solo.is_some() { None } else { Some(view.layer) };
+                        map.redraw(&ctx);
+                    }
+                }
+                if lbr || rbr {
+                    if let Some(map) = view.tiles.as_mut() {
+                        let count = map.layers.len();
+                        if count > 1 {
+                            view.layer = if lbr {
+                                (view.layer + count - 1) % count
+                            } else {
+                                (view.layer + 1) % count
+                            };
+                            if map.solo.is_some() {
+                                map.solo = Some(view.layer);
+                                map.redraw(&ctx);
+                            }
+                        }
+                    }
+                }
+                if copy && view.sel.is_some() {
+                    view.copy_selection();
+                }
+                if del {
+                    view.clear_selection();
+                }
+                if esc {
+                    view.sel = None;
+                }
             }
-            if esc {
-                view.selected = None;
-            }
-        } else if view.tool == Tool2D::Tiles {
-            if del {
-                view.clear_selection();
-            }
-            if esc {
-                view.sel = None;
+            Tool2D::Collision => {
+                if b {
+                    view.coll_value = BLOCKED;
+                }
+                if e {
+                    view.coll_value = 0;
+                }
             }
         }
     }
+    let objects_tool = view.tool == Tool2D::Objects;
+    let over_rail = |p: egui::Pos2| rail_rect.is_some_and(|r| r.contains(p));
     // right or middle drag always pans
     if response.dragged_by(egui::PointerButton::Secondary) || response.dragged_by(egui::PointerButton::Middle) {
         view.pan += response.drag_delta();
@@ -1374,7 +1753,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui, level: &str, region: i32) {
     // Tiles / Collision tool: the left button paints
     if !objects_tool {
         let (primary_down, pressed, released, alt) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.primary_released(), i.modifiers.alt));
-        let pointer = response.interact_pointer_pos().or(response.hover_pos());
+        let pointer = response.interact_pointer_pos().or(response.hover_pos()).filter(|p| !over_rail(*p));
         match pointer {
             Some(p) => {
                 let m = (p - origin) / zoom;
@@ -1493,6 +1872,19 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui, level: &str, region: i32) {
             let changed = view.is_changed(o);
             let cell = egui::pos2(o.x * 8.0, o.y * 8.0);
             let r = match o.kind.as_str() {
+                "monster_zone" => {
+                    let r = egui::Rect::from_min_size(to_screen(cell), egui::vec2(o.w * 8.0, o.h * 8.0) * zoom);
+                    let red = egui::Color32::from_rgb(255, 90, 80);
+                    painter.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(255, 90, 80, if sel { 60 } else { 22 }));
+                    painter.rect_stroke(r, 0.0, egui::Stroke::new(if sel { 2.5 } else { 1.5 }, red), egui::StrokeKind::Inside);
+                    if let Some(text) = crate::ui::panels::encounters_ui::node_summary(&o.props) {
+                        let galley = painter.layout_no_wrap(text, egui::FontId::proportional(11.0), egui::Color32::WHITE);
+                        let bg = egui::Rect::from_min_size(r.min + egui::vec2(4.0, 4.0), galley.size()).expand(2.0);
+                        painter.rect_filled(bg, 3.0, egui::Color32::from_black_alpha(170));
+                        painter.galley(bg.min + egui::vec2(2.0, 2.0), galley, egui::Color32::WHITE);
+                    }
+                    r
+                }
                 "trigger" => {
                     let r = egui::Rect::from_min_size(to_screen(cell), egui::vec2(o.w * 8.0, o.h * 8.0) * zoom);
                     painter.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(80, 200, 255, if sel { 90 } else { 40 }));
@@ -1521,7 +1913,9 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui, level: &str, region: i32) {
                     let foot = cell + egui::vec2(span * 4.0, 8.0);
                     let r = match &tex {
                         Some(tex) => {
-                            let (uv, frame) = gimmick_frame(tex.size());
+                            // the camp horse is a character sheet (16 px frames), not a gimmick strip
+                            let fallback = if o.camp_prop.is_some() { first_frame } else { gimmick_frame };
+                            let (uv, frame) = sheet_frame(&view.sprite_frames, o.sprite.as_deref().unwrap_or(""), tex.size(), fallback);
                             let r = egui::Rect::from_min_size(to_screen(foot - egui::vec2(frame.x / 2.0, frame.y)), frame * zoom);
                             painter.image(tex.id(), r, uv, egui::Color32::WHITE);
                             r
@@ -1529,11 +1923,15 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui, level: &str, region: i32) {
                         None => {
                             // no sprite of its own (bookshelf, sparkly spot): a marker on the cell
                             let c = to_screen(cell + egui::vec2(4.0, 4.0));
-                            let rad = (5.0 * zoom).clamp(5.0, 14.0);
+                            let rad = (6.0 * zoom).clamp(7.0, 16.0);
                             if o.glitter_row.is_some() {
-                                // a four-point sparkle: two crossed diamonds
-                                let gold = egui::Color32::from_rgb(255, 236, 110);
-                                let (long, short) = (rad * 1.4, rad * 0.4);
+                                // dark halo + bright gold 4-point star + white core so it stands out on any map
+                                let halo = egui::Color32::from_rgba_unmultiplied(20, 18, 10, 185);
+                                let gold = egui::Color32::from_rgb(255, 232, 70);
+                                let core = egui::Color32::from_rgb(255, 255, 230);
+                                painter.circle_filled(c, rad * 1.15, halo);
+                                painter.circle_stroke(c, rad * 1.15, egui::Stroke::new(1.2, gold));
+                                let (long, short) = (rad * 1.45, rad * 0.42);
                                 painter.add(egui::Shape::convex_polygon(
                                     vec![c + egui::vec2(0.0, -long), c + egui::vec2(short, 0.0), c + egui::vec2(0.0, long), c + egui::vec2(-short, 0.0)],
                                     gold,
@@ -1544,10 +1942,11 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui, level: &str, region: i32) {
                                     gold,
                                     egui::Stroke::NONE,
                                 ));
+                                painter.circle_filled(c, rad * 0.32, core);
                             } else {
                                 let b = egui::Rect::from_center_size(c, egui::vec2(rad * 1.8, rad * 1.8));
-                                painter.rect_filled(b, 2.0, egui::Color32::from_rgba_unmultiplied(110, 150, 255, 150));
-                                painter.rect_stroke(b, 2.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(170, 200, 255)), egui::StrokeKind::Inside);
+                                painter.rect_filled(b, 2.0, egui::Color32::from_rgba_unmultiplied(110, 150, 255, 165));
+                                painter.rect_stroke(b, 2.0, egui::Stroke::new(1.2, egui::Color32::from_rgb(190, 215, 255)), egui::StrokeKind::Inside);
                             }
                             egui::Rect::from_center_size(c, egui::vec2(rad * 2.4, rad * 2.4))
                         }
@@ -1571,12 +1970,13 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui, level: &str, region: i32) {
                 }
                 _ => {
                     // actor: sprite's first frame standing on its cell (feet at the cell's bottom edge)
-                    let sprite = o.entity_id.and_then(|id| view.sprite_name(region, id)).map(str::to_owned);
+                    // party members carry their own sprite; NPCs are looked up by entity id
+                    let sprite = o.sprite.clone().or_else(|| o.entity_id.and_then(|id| view.sprite_name(region, id)).map(str::to_owned));
                     let tex = sprite.as_deref().and_then(|s| view.sprite(&ctx, &root, s));
                     let foot = cell + egui::vec2(4.0, 8.0);
                     let r = match &tex {
                         Some(tex) => {
-                            let (uv, frame) = first_frame(tex.size());
+                            let (uv, frame) = sheet_frame(&view.sprite_frames, sprite.as_deref().unwrap_or(""), tex.size(), first_frame);
                             let r = egui::Rect::from_min_size(to_screen(foot - egui::vec2(frame.x / 2.0, frame.y)), frame * zoom);
                             painter.image(tex.id(), r, uv, egui::Color32::WHITE);
                             r
@@ -1622,38 +2022,57 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui, level: &str, region: i32) {
         }
         let m = (p - origin) / zoom;
         let (cx, cy) = ((m.x / 8.0).floor(), (m.y / 8.0).floor());
+        let narrow = rect.width() < 700.0;
         let text = match view.tool {
-            Tool2D::Objects => format!("cell {cx}, {cy}  (8 px)  \u{b7}  drag: move the object under the pointer, else pan  \u{b7}  wheel: zoom  \u{b7}  click: select"),
+            Tool2D::Objects => {
+                if narrow {
+                    format!("cell {cx}, {cy}")
+                } else {
+                    format!("cell {cx}, {cy}  (8 px)  \u{b7}  drag: move object or pan  \u{b7}  wheel: zoom  \u{b7}  click: select")
+                }
+            }
             Tool2D::Tiles => {
                 let what = match (view.tiles.as_ref(), view.hover_cell) {
                     (Some(map), Some((tx, ty))) => {
                         let layer = view.layer.min(map.layers.len().saturating_sub(1));
                         match map.get(layer, tx, ty) {
-                            EMPTY => format!("{} cell {tx}, {ty}: empty", map.layer_name(layer)),
-                            c => format!("{} cell {tx}, {ty}: chip {c}", map.layer_name(layer)),
+                            EMPTY => format!("{} ({tx}, {ty}): empty", map.layer_name(layer)),
+                            c => format!("{} ({tx}, {ty}): chip {c}", map.layer_name(layer)),
                         }
                     }
-                    _ => "outside this layer".to_string(),
+                    _ => "outside layer".to_string(),
                 };
-                format!("{what}  \u{b7}  left: {}  \u{b7}  Alt+click: pick  \u{b7}  right-drag: pan  \u{b7}  wheel: zoom", match view.tile_tool {
-                    TileTool::Paint => "paint",
-                    TileTool::Erase => "erase",
-                    TileTool::Pick => "pick",
-                    TileTool::Select => "select / move",
-                })
+                if narrow {
+                    what
+                } else {
+                    format!("{what}  \u{b7}  left: {}  \u{b7}  Alt+click: pick  \u{b7}  right-drag: pan", match view.tile_tool {
+                        TileTool::Paint => "paint",
+                        TileTool::Erase => "erase",
+                        TileTool::Pick => "pick",
+                        TileTool::Select => "select / move",
+                    })
+                }
             }
             Tool2D::Collision => match view.coll_pick(cx as i64, cy as i64) {
                 Some((g, cell)) => {
                     let grid = &view.grids[g];
                     let zone = grid.zones.get(cell).copied().unwrap_or(0xFF);
-                    format!(
-                        "cell {cx}, {cy}  \u{b7}  grid {g}  \u{b7}  flags {}{}{}  \u{b7}  left: paint  \u{b7}  right-drag: pan",
-                        grid.flags[cell],
-                        if grid.flags[cell] & BLOCKED != 0 { " (blocked)" } else { " (walkable)" },
-                        if zone == 0xFF { String::new() } else { format!("  \u{b7}  zone {zone}") }
-                    )
+                    if narrow {
+                        format!(
+                            "({cx}, {cy}) flags {}{}",
+                            grid.flags[cell],
+                            if grid.flags[cell] & BLOCKED != 0 { " blocked" } else { " walk" }
+                        )
+                    } else {
+                        format!(
+                            "cell {cx}, {cy}  \u{b7}  grid {g}  \u{b7}  flags {}{}{}  \u{b7}  left: paint  \u{b7}  right-drag: pan",
+                            grid.flags[cell],
+                            if grid.flags[cell] & BLOCKED != 0 { " (blocked)" } else { " (walkable)" },
+                            if zone == 0xFF { String::new() } else { format!("  \u{b7}  zone {zone}") }
+                        )
+                    }
                 }
-                None => format!("cell {cx}, {cy}  \u{b7}  no walk grid here"),
+                None => format!("cell {cx}, {cy}  \u{b7}  no walk grid"),
             },
         };
         let galley = painter.layout_no_wrap(text, egui::FontId::proportional(11.0), theme::TEXT_DIM);
@@ -1661,6 +2080,44 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui, level: &str, region: i32) {
         painter.rect_filled(egui::Rect::from_min_size(pos, galley.size()).expand(3.0), 3.0, egui::Color32::from_black_alpha(170));
         painter.galley(pos, galley, theme::TEXT_DIM);
     }
+
+    // Bottom-right canvas HUD: metadata + clickable zoom pill
+    let changes = view.change_count();
+    let zoom_pct = format!("{:.0}%", view.zoom * 100.0);
+    egui::Area::new(egui::Id::unique("editor2d_hud_br"))
+        .fixed_pos(rect.right_bottom() - egui::vec2(8.0, 6.0))
+        .pivot(egui::Align2::RIGHT_BOTTOM)
+        .order(egui::Order::Middle)
+        .show(&ctx, |ui| {
+            egui::Frame::new()
+                .fill(egui::Color32::from_black_alpha(175))
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(7, 2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if changes > 0 {
+                            ui.label(egui::RichText::new(format!("\u{25cf} {changes} 2D edit(s)")).color(theme::ACCENT).size(11.0))
+                                .on_hover_text("2D objects, tiles and collision edits — saved with Save / Save to mod");
+                        }
+                        if n_exits > 0 {
+                            ui.label(theme::faint_label(format!("{n_exits} exits (in Inspector)")));
+                        }
+                        if let Some(bg) = background.as_deref().filter(|b| *b != level) {
+                            ui.label(theme::faint_label(format!("map: {bg}")))
+                                .on_hover_text("This level shares another level's 2D tile map: tile edits affect every level using it");
+                        }
+                        if ui
+                            .add(egui::Button::new(egui::RichText::new(zoom_pct).monospace().size(11.0).color(theme::TEXT_DIM)).frame(false))
+                            .on_hover_text("Click to fit map to view  (F)")
+                            .clicked()
+                        {
+                            view.fit = true;
+                        }
+                    });
+                });
+        });
 }
 
 /// Objects under a screen point, topmost first: actors (drawn last) before triggers/points, smaller rects first.
@@ -1672,6 +2129,8 @@ fn under_pointer(hits: &[(usize, egui::Rect)], p: egui::Pos2) -> Vec<usize> {
 
 fn describe(o: &Obj2D, sprite: Option<&str>) -> String {
     match o.kind.as_str() {
+        "actor" if o.party_member.is_some() => format!("{} (party layout, work {}) at ({}, {})", o.label, o.work, o.x, o.y),
+        "monster_zone" => format!("Monster zone at ({}, {}) size {} x {}", o.x, o.y, o.w, o.h),
         "actor" => format!("Actor #{} at ({}, {}){}", o.entity_id.unwrap_or(-1), o.x, o.y, sprite.map(|s| format!("  \u{b7}  sprite {s}")).unwrap_or_default()),
         "trigger" => format!("Trigger at ({}, {}) size {} x {}", o.x, o.y, o.w, o.h),
         "gimmick" => {
@@ -1734,9 +2193,12 @@ pub fn inspector(app: &mut ViewerApp, ui: &mut egui::Ui, region: i32) -> Option<
             let mut working = o.clone();
             ui.horizontal_wrapped(|ui| {
                 for (name, _) in &o.fields {
+                    // Loot fields have their own user-friendly editor below
+                    if matches!(name.as_str(), "drop_row" | "glitter_row" | "book_item") {
+                        continue;
+                    }
                     let label = match name.as_str() {
                         "entity_id" => "entity id",
-                        "drop_row" => "drop row",
                         other => other,
                     };
                     ui.label(theme::faint_label(label));
@@ -1746,6 +2208,42 @@ pub fn inspector(app: &mut ViewerApp, ui: &mut egui::Ui, region: i32) -> Option<
                     }
                 }
             });
+            let mut loot_note: Option<String> = None;
+            if o.kind == "gimmick" && (o.drop_row.is_some() || o.glitter_row.is_some() || o.book_item.is_some()) {
+                egui::CollapsingHeader::new(egui::RichText::new("Loot / Contents").strong())
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let salt = format!("2d_{}_{}_{}", level, o.array, o.record_offset);
+                        if let Some(ref mut row) = working.drop_row {
+                            let res = crate::ui::panels::loot_ui::fixed_drop_editor(ui, &root, row, &salt, &level);
+                            if res.record_changed {
+                                *row = (*row).clamp(0, 0xFFFF);
+                            }
+                            if let Some(msg) = res.message {
+                                loot_note = Some(msg);
+                            }
+                        } else if let Some(ref mut row) = working.glitter_row {
+                            let res = crate::ui::panels::loot_ui::glitter_drop_editor(ui, &root, row, &salt);
+                            if res.record_changed {
+                                *row = (*row).clamp(0, 0xFFFF);
+                            }
+                            if let Some(msg) = res.message {
+                                loot_note = Some(msg);
+                            }
+                        } else if let Some(ref mut item) = working.book_item {
+                            let res = crate::ui::panels::loot_ui::book_item_editor(ui, &root, item, &salt);
+                            if res.record_changed {
+                                *item = (*item).clamp(0, 0xFFFF);
+                            }
+                            if let Some(msg) = res.message {
+                                loot_note = Some(msg);
+                            }
+                        }
+                    });
+            }
+            if let Some(msg) = loot_note {
+                ui.label(egui::RichText::new(msg).color(theme::INFO).small());
+            }
             if working.fields.iter().any(|(n, _)| working.get(n) != o.get(n)) {
                 let (dx, dy) = (working.x - o.x, working.y - o.y);
                 let follow = view.follow.clone();
@@ -1771,7 +2269,7 @@ pub fn inspector(app: &mut ViewerApp, ui: &mut egui::Ui, region: i32) -> Option<
                         .iter()
                         .enumerate()
                         .filter(|(j, c)| {
-                            *j != i && !c.deleted && c.kind == "actor" && o.kind == "actor" && c.entity_id == o.entity_id
+                            *j != i && !c.deleted && c.kind == "actor" && o.kind == "actor" && c.entity_id == o.entity_id && c.party_member == o.party_member
                                 && (c.x - o.x).abs() <= 1.0 && (c.y - o.y).abs() <= 1.0
                         })
                         .map(|(j, c)| (j, c.group))
@@ -1860,13 +2358,13 @@ pub fn inspector(app: &mut ViewerApp, ui: &mut egui::Ui, region: i32) -> Option<
         }
         if o.kind == "gimmick" {
             if o.drop_row.is_some() {
-                ui.label(theme::faint_label("The drop row is a row of fieldcmn/fixed_drop_param (item + count), the same row the 3D record of this chest / pot carries: change both, or edit the row itself in Data > Tables. 65535 = nothing."));
+                ui.label(theme::faint_label("Editing this row in Loot / Contents updates fieldcmn/fixed_drop_param for both 2D and 3D; Save to mod stages fieldcmn.pack."));
             }
             if o.glitter_row.is_some() {
-                ui.label(theme::faint_label("Sparkly spot: its id is a row of fieldcmn/glitter_drop_param, the same row as the level's 3D sparkly spot (which is emulator-proven)."));
+                ui.label(theme::faint_label("Editing this sparkly spot updates fieldcmn/glitter_drop_param for both 2D and 3D; Save to mod stages fieldcmn.pack."));
             }
             if o.label == "Bookshelf" || o.label == "Book" {
-                ui.label(theme::faint_label("What a shelf or book says comes from the region's book_ie text bank (Game text editor); which entry belongs to which shelf is not decoded yet."));
+                ui.label(theme::faint_label("Recipe books / items on a bookshelf are stored directly in the level record. Reading text comes from the region's book_ie text bank."));
             }
         }
         if o.kind == "actor" {
@@ -1884,5 +2382,220 @@ pub fn inspector(app: &mut ViewerApp, ui: &mut egui::Ui, region: i32) -> Option<
         });
     }
     let _ = level;
+    if let Some(i) = picked_index.filter(|_| picked.as_ref().is_some_and(|o| o.kind == "monster_zone")) {
+        let zone = picked.clone().unwrap_or_default();
+        let original = app.panels.editor.view2d.original_of(&zone).map(|r| r.props.clone()).unwrap_or_else(|| zone.props.clone());
+        let mut props = zone.props.clone();
+        if crate::ui::panels::encounters_ui::section(app, ui, "monster_zone", &mut props, &original) {
+            let view = &mut app.panels.editor.view2d;
+            view.snapshot();
+            if let Some(o) = view.objects_mut().and_then(|objs| objs.get_mut(i)) {
+                o.props = props;
+            }
+        }
+    }
     actor
+}
+
+/// Left-hand Scene tree when 2D mode is active: lists the 2D level's own objects
+/// (actors, interactables/gimmicks, triggers, exits, points) and selects/focuses on click.
+pub fn scene_tree(
+    view: &mut View2D,
+    ui: &mut egui::Ui,
+    filter: &mut String,
+    collapsed: &mut std::collections::HashSet<String>,
+) {
+    let Some(doc) = view.doc.as_ref() else {
+        ui.label(theme::faint_label("No 2D objects loaded for this level."));
+        return;
+    };
+
+    let needle = filter.trim().to_lowercase();
+    enum Row2D {
+        Group(&'static str, &'static str, usize),
+        Obj(usize),
+    }
+
+    let obj_row_label = |i: usize, o: &Obj2D| -> String {
+        let base = match o.kind.as_str() {
+            "gimmick" => {
+                let contents = gimmick_text(o);
+                if contents.is_empty() {
+                    format!("{} {:02}", o.label, i)
+                } else {
+                    format!("{} {:02}  \u{b7}  {contents}", o.label, i)
+                }
+            }
+            "actor" if o.party_member.is_some() => format!("{} {:02}  [party, work {}]", o.label, i, o.work),
+            "monster_zone" => {
+                let what = crate::ui::panels::encounters_ui::node_summary(&o.props).unwrap_or_default();
+                format!("Monster zone {:02}  \u{b7}  {what}", i)
+            }
+            "actor" => {
+                let id = o.entity_id.map(|n| format!("#{n}")).unwrap_or_default();
+                format!("Actor {:02}  {id}  [g{}]", i, o.group)
+            }
+            "trigger" => format!("Trigger {:02}  ({}x{})", i, o.w as i32, o.h as i32),
+            "exit" => {
+                let dest = o.destination_map.unwrap_or(-1);
+                let name = crate::ui::panels::editor::map_name(dest).unwrap_or_default();
+                format!("Exit {:02}  >  {name}", i)
+            }
+            "point" => format!("Point {:02}  ({}, {})", i, o.x as i32, o.y as i32),
+            other => format!("{other} {:02}", i),
+        };
+        if o.deleted {
+            format!("{base}  (deleted)")
+        } else if o.new_from.is_some() {
+            format!("{base}  (new)")
+        } else {
+            base
+        }
+    };
+
+    let mut rows: Vec<Row2D> = Vec::new();
+    for (kind, title, key) in [
+        ("gimmick", "Interactables (2D)", "2d_gimmick"),
+        ("actor", "Actors (2D)", "2d_actor"),
+        ("monster_zone", "Monster zones (2D)", "2d_monster_zone"),
+        ("trigger", "Triggers (2D)", "2d_trigger"),
+        ("exit", "Exits (2D)", "2d_exit"),
+        ("point", "Points (2D)", "2d_point"),
+    ] {
+        let members: Vec<usize> = doc
+            .objects
+            .iter()
+            .enumerate()
+            .filter(|(i, o)| {
+                o.kind == kind
+                    && view.group.map_or(true, |g| o.group == g)
+                    && !view.hidden_layout(o)
+                    && (needle.is_empty() || obj_row_label(*i, o).to_lowercase().contains(&needle))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        rows.push(Row2D::Group(title, key, members.len()));
+        if !collapsed.contains(key) || !needle.is_empty() {
+            rows.extend(members.into_iter().map(Row2D::Obj));
+        }
+    }
+
+    let visible_objects: Vec<usize> = rows
+        .iter()
+        .filter_map(|r| match r {
+            Row2D::Obj(i) => Some(*i),
+            Row2D::Group(..) => None,
+        })
+        .collect();
+    let selected = view.selected;
+    let mut pick: Option<usize> = None;
+    let mut toggle: Option<&'static str> = None;
+    let mut scroll_row: Option<usize> = None;
+    if let Some((i, _)) = crate::ui::list_nav(ui.ctx(), &visible_objects, selected.as_ref()) {
+        pick = Some(i);
+        scroll_row = rows.iter().position(|r| matches!(r, Row2D::Obj(o) if *o == i));
+    }
+
+    crate::ui::show_rows_scrolled(
+        ui,
+        "editor_scene_tree_2d",
+        19.0,
+        2.0,
+        rows.len(),
+        scroll_row,
+        |ui, range| {
+            for at in range {
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 19.0), egui::Sense::click());
+                let painter = ui.painter_at(rect);
+                let mid = rect.center().y;
+                match &rows[at] {
+                    Row2D::Group(title, key, count) => {
+                        let open = !collapsed.contains(*key) || !needle.is_empty();
+                        let x = rect.left() + 8.0;
+                        let pts = if open {
+                            vec![egui::pos2(x, mid - 2.0), egui::pos2(x + 8.0, mid - 2.0), egui::pos2(x + 4.0, mid + 3.0)]
+                        } else {
+                            vec![egui::pos2(x + 1.0, mid - 4.0), egui::pos2(x + 1.0, mid + 4.0), egui::pos2(x + 6.0, mid)]
+                        };
+                        painter.add(egui::Shape::convex_polygon(pts, theme::TEXT_DIM, egui::Stroke::NONE));
+                        painter.text(egui::pos2(x + 14.0, mid), egui::Align2::LEFT_CENTER, *title, egui::FontId::proportional(12.0), theme::TEXT_DIM);
+                        painter.text(
+                            egui::pos2(rect.right() - 4.0, mid),
+                            egui::Align2::RIGHT_CENTER,
+                            count.to_string(),
+                            egui::FontId::proportional(10.5),
+                            theme::TEXT_FAINT,
+                        );
+                        if response.clicked() {
+                            toggle = Some(*key);
+                        }
+                    }
+                    Row2D::Obj(i) => {
+                        let o = &doc.objects[*i];
+                        let is_sel = selected == Some(*i);
+                        if is_sel {
+                            painter.rect_filled(rect, 3.0, theme::ACCENT.linear_multiply(0.25));
+                        } else if response.hovered() {
+                            painter.rect_filled(rect, 3.0, theme::BG_RAISED);
+                        }
+                        let dot_color = match o.kind.as_str() {
+                            "gimmick" if o.glitter_row.is_some() => egui::Color32::from_rgb(255, 232, 70),
+                            "gimmick" => egui::Color32::from_rgb(230, 170, 80),
+                            "actor" => egui::Color32::from_rgb(90, 190, 255),
+                            "trigger" => egui::Color32::from_rgb(160, 120, 255),
+                            "monster_zone" => egui::Color32::from_rgb(255, 90, 80),
+                            "exit" => egui::Color32::from_rgb(100, 220, 140),
+                            _ => theme::TEXT_FAINT,
+                        };
+                        painter.circle_filled(egui::pos2(rect.left() + 18.0, mid), 3.0, dot_color);
+                        let text_color = if o.deleted {
+                            theme::TEXT_FAINT
+                        } else if is_sel {
+                            theme::TEXT
+                        } else {
+                            theme::TEXT_DIM
+                        };
+                        let label = obj_row_label(*i, o);
+                        painter.text(
+                            egui::pos2(rect.left() + 26.0, mid),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            egui::FontId::proportional(11.5),
+                            text_color,
+                        );
+                        if response.clicked() {
+                            pick = Some(*i);
+                        }
+                    }
+                }
+            }
+        },
+    );
+
+    if let Some(key) = toggle {
+        if !collapsed.remove(key) {
+            collapsed.insert(key.to_string());
+        }
+    }
+    if let Some(i) = pick {
+        view.selected = Some(i);
+        view.follow.clear();
+        view.tool = Tool2D::Objects;
+        // Make sure the picked object's category is visible
+        if let Some(doc) = view.doc.as_ref() {
+            if let Some(o) = doc.objects.get(i) {
+                match o.kind.as_str() {
+                    "gimmick" => view.show_gimmicks = true,
+                    "actor" => view.show_actors = true,
+                    "trigger" => view.show_triggers = true,
+                    "monster_zone" => view.show_monsters = true,
+                    "point" => view.show_points = true,
+                    _ => {}
+                }
+            }
+        }
+    }
 }

@@ -1276,7 +1276,7 @@ fn draw_cell(
             let mut cancel = false;
             // A 2,875-entry item list needs a filter; the text lives in egui's
             // temporary store so it survives the per-frame rebuild of the popup.
-            let filter_id = egui::Id::new(("ref_filter", row, field_index));
+            let filter_id = egui::Id::unique(("ref_filter", row, field_index));
             egui::ComboBox::from_id_salt(("cell_ref", row, field_index))
                 .selected_text(truncate(&current_label, 30))
                 .width(340.0)

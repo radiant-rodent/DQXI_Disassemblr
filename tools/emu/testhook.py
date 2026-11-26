@@ -40,9 +40,11 @@ CALL = bytes.fromhex("6f2818eb")             # bl HOOK (from RETURN_AT)
 
 def _free_spot(out: bytearray) -> int:
     """Where the hook goes: its usual cave when free, else the first zero-filled, 8-byte aligned run in the
-    .text tail. The English patch's own code caves sit on the usual cave, so the patched executable needs this."""
+    .text tail. The English patch's own code caves sit on the usual cave, so the patched executable needs this.
+    The search starts past Luma's LayeredFS payload area (0x72403C-0x72423C, tools/luma_check.py), so a test build
+    also boots with Luma's writes simulated and passes the exporter's Luma check."""
     need = len(CODE)
-    for at in [HOOK] + list(range(0x724000, 0x725000 - need, 8)):
+    for at in [HOOK] + list(range(0x724240, 0x725000 - need, 8)):
         h = at - BASE
         if not any(out[h:h + need]):
             return at

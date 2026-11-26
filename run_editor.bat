@@ -16,6 +16,8 @@ if not exist "%EXE%" goto failed
 
 :run
 set "DQXI_START_SECTION=editor"
+rem optional machine-local settings (project root, start map ...)
+if exist "%~dp0run_editor.local.bat" call "%~dp0run_editor.local.bat"
 echo Starting DQXI Level Editor. Close this window to stop it.
 echo.
 "%EXE%" %*

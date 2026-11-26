@@ -67,6 +67,7 @@ impl FieldType {
         }
     }
 
+    #[cfg(test)]
     pub fn is_text(self) -> bool {
         self == FieldType::Text
     }
@@ -76,6 +77,7 @@ impl FieldType {
 #[derive(Clone, Debug)]
 pub struct Reference {
     pub table: String,
+    #[allow(dead_code)]
     pub field: String,
 }
 
@@ -97,8 +99,10 @@ pub struct Field {
 pub struct Schema {
     pub title: String,
     pub category: String,
+    #[allow(dead_code)]
     pub type_name: String,
     pub row_size: usize,
+    #[allow(dead_code)]
     pub pack: String,
     pub label: Option<String>,
     pub id: Option<String>,
@@ -254,6 +258,7 @@ impl SchemaSet {
     }
 
     /// Tables with a hand-written schema - the ones the editor can label.
+    #[cfg(test)]
     pub fn named(&self) -> usize {
         self.exact.len() + self.patterns.len()
     }
@@ -584,12 +589,8 @@ impl TableDoc {
     /// Open a table's original BXON. `fallback` is used when the file is absent
     /// (the editor shows the error instead of panicking).
     pub fn open(dirs: &Dirs, rel: &str) -> Option<TableDoc> {
-        let path = dirs
-            .root
-            .join("game_data")
-            .join("packs")
-            .join(rel)
-            .with_extension("bxon");
+        // the mod's grown copy when tools/table_extend.py added rows (data/new_ids.rs), else retail
+        let path = super::new_ids::table_path(&dirs.root, rel);
         let mut set = SchemaSet::default();
         set.load(&dirs.root);
         let schema = set.get(rel).cloned();
@@ -887,18 +888,32 @@ impl TableDoc {
         if field.ty == FieldType::Text {
             return Value::Text(self.text_value(row, field));
         }
-        let shift = (field.offset & 3) * 8;
-        let mask: u32 = match field.ty.width() {
-            1 => 0xFF,
-            2 => 0xFFFF,
-            _ => 0xFFFF_FFFF,
-        };
-        let raw = (self.word(row, field.offset) >> shift) & mask;
+        // the field's own bytes: fields need not be aligned (encount_table packs u32 weights at +14, +24 ...)
+        let pos = self.rows[row] + field.offset;
+        let width = field.ty.width();
+        if pos + width > self.bytes.len() {
+            return Value::Int(0);
+        }
+        let mut b = [0u8; 4];
+        b[..width].copy_from_slice(&self.bytes[pos..pos + width]);
+        let raw = u32::from_le_bytes(b);
         match field.ty {
             FieldType::F32 => Value::Float(f32::from_bits(raw)),
             FieldType::S32 => Value::Int(raw as i32 as i64),
             _ => Value::Int(raw as i64),
         }
+    }
+
+    /// Whether a string field's stored block is UTF-16 (first code unit has a zero high byte), whatever its text.
+    fn stored_utf16(&self, row: usize, field: &Field) -> bool {
+        let Some(&start) = self.rows.get(row) else { return false };
+        let pos = start + field.offset;
+        if pos + 4 > self.bytes.len() {
+            return false;
+        }
+        let rel = self.u32_at(pos) as usize;
+        let target = pos.wrapping_add(rel);
+        rel != 0 && target + 2 <= self.bytes.len() && self.bytes[target] != 0 && self.bytes[target + 1] == 0
     }
 
     pub fn text_value(&self, row: usize, field: &Field) -> String {
@@ -1025,32 +1040,23 @@ impl TableDoc {
         if row >= self.rows.len() {
             return Err("row out of range".into());
         }
-        let pos = self.rows[row] + (field.offset & !3);
-        if pos + 4 > self.bytes.len() {
+        let pos = self.rows[row] + field.offset;
+        let width = field.ty.width();
+        if pos + width > self.bytes.len() {
             return Err("field is outside the file".into());
         }
-        let mut old = [0u8; 4];
-        old.copy_from_slice(&self.bytes[pos..pos + 4]);
-        let shift = (field.offset & 3) * 8;
-        let width = field.ty.width();
-        let mask: u32 = if width == 4 { 0xFFFF_FFFF } else { ((1u32 << (width * 8)) - 1) << shift };
+        let old = self.bytes[pos..pos + width].to_vec();
         let bits: u32 = match value {
             Value::Float(v) => v.to_bits(),
             Value::Int(v) => *v as u32,
             Value::Text(_) => return Err("text is not written".into()),
         };
-        let word = u32::from_le_bytes(old);
-        let word = if width == 4 {
-            bits
-        } else {
-            (word & !mask) | ((bits << shift) & mask)
-        };
-        let new = word.to_le_bytes();
+        let new = bits.to_le_bytes()[..width].to_vec();
         if new == old {
             return Ok(pos);
         }
-        self.bytes[pos..pos + 4].copy_from_slice(&new);
-        self.undo.push(Edit { pos, old: old.to_vec(), new: new.to_vec(), tail: Vec::new() });
+        self.bytes[pos..pos + width].copy_from_slice(&new);
+        self.undo.push(Edit { pos, old, new, tail: Vec::new() });
         self.redo.clear();
         self.refresh_labels();
         Ok(pos)
@@ -1069,7 +1075,10 @@ impl TableDoc {
             return Err("field is outside the file".into());
         }
         let current = self.text_value(row, field);
-        let ascii_id = !current.is_empty() && current.bytes().all(|b| (0x20..0x7F).contains(&b));
+        // ASCII id (icon / model name) or UTF-16 text: judge by the STORED bytes. English UTF-16 text decodes to
+        // printable ASCII, so testing the decoded text wrote item names as 8-bit strings, which the game shows as
+        // nothing ("You found !"; same fix as Table._is_utf16 in tools/table_edit.py).
+        let ascii_id = !current.is_empty() && current.bytes().all(|b| (0x20..0x7F).contains(&b)) && !self.stored_utf16(row, field);
         let len_before = self.bytes.len();
         let mut payload: Vec<u8> = if ascii_id {
             if !text.is_ascii() {
@@ -1149,15 +1158,66 @@ impl TableDoc {
         self.bytes[dst..dst + size].copy_from_slice(&row);
         self.undo.push(Edit { pos: dst, old, new: row, tail: Vec::new() });
         self.redo.clear();
+        let edits = self.undo.len();
         self.set(dest, &id, &Value::Int(new_id))?;
-        // fold the id write into the row edit so the whole claim is one undo step
-        let id_edit = self.undo.pop();
-        if let (Some(id_edit), Some(row_edit)) = (id_edit, self.undo.last_mut()) {
-            let at = id_edit.pos - row_edit.pos;
-            row_edit.new[at..at + 4].copy_from_slice(&id_edit.new);
+        // fold the id write into the row edit so the whole claim is one undo step (set pushes nothing when the id already matched)
+        if self.undo.len() > edits {
+            let id_edit = self.undo.pop();
+            if let (Some(id_edit), Some(row_edit)) = (id_edit, self.undo.last_mut()) {
+                let at = id_edit.pos - row_edit.pos;
+                row_edit.new[at..at + id_edit.new.len()].copy_from_slice(&id_edit.new);
+            }
         }
         self.refresh_labels();
         Ok(dest)
+    }
+
+    /// Absolute byte offset of a `FieldType::Text` cell's string payload, if non-null.
+    pub fn string_target(&self, row: usize, field: &Field) -> Option<usize> {
+        if field.ty != FieldType::Text {
+            return None;
+        }
+        let base = *self.rows.get(row)?;
+        let at = base + field.offset;
+        if at + 4 > self.bytes.len() {
+            return None;
+        }
+        let rel = i32::from_le_bytes(self.bytes[at..at + 4].try_into().ok()?);
+        if rel == 0 {
+            return None;
+        }
+        let target = at as i64 + rel as i64;
+        (target >= 0 && (target as usize) < self.bytes.len()).then_some(target as usize)
+    }
+
+    /// Copy every byte of `source` into `dest` in-place, re-aiming self-relative
+    /// string pointers so text fields stay valid. Recorded as one undo step.
+    pub fn copy_row_into(&mut self, source: usize, dest: usize) -> Result<(), String> {
+        if source >= self.rows.len() || dest >= self.rows.len() {
+            return Err("row out of range".into());
+        }
+        if source == dest {
+            return Ok(());
+        }
+        let (src, dst, size) = (self.rows[source], self.rows[dest], self.row_size);
+        let old = self.bytes[dst..dst + size].to_vec();
+        let mut row = self.bytes[src..src + size].to_vec();
+        for field in self.fields().iter().filter(|f| f.ty == FieldType::Text && f.offset % 4 == 0) {
+            let o = field.offset;
+            if o + 4 <= size {
+                let value = i32::from_le_bytes(row[o..o + 4].try_into().unwrap());
+                if value != 0 {
+                    let target = (src + o) as i64 + value as i64;
+                    let rel = (target - (dst + o) as i64) as i32;
+                    row[o..o + 4].copy_from_slice(&rel.to_le_bytes());
+                }
+            }
+        }
+        self.bytes[dst..dst + size].copy_from_slice(&row);
+        self.undo.push(Edit { pos: dst, old, new: row, tail: Vec::new() });
+        self.redo.clear();
+        self.refresh_labels();
+        Ok(())
     }
 
     /// Re-check every modified cell before a save.
@@ -1185,11 +1245,103 @@ impl TableDoc {
     }
 
     pub fn is_dirty(&self, row: usize, field: &Field) -> bool {
-        // A cell is modified when its bytes no longer match the pristine file.
-        let pos = self.rows[row] + (field.offset & !3);
-        pos + 4 <= self.pristine.len()
-            && pos + 4 <= self.bytes.len()
-            && self.bytes[pos..pos + 4] != self.pristine[pos..pos + 4]
+        if row >= self.rows.len() {
+            return false;
+        }
+        let pos = self.rows[row] + field.offset;
+        let w = field.ty.width();
+        pos + w <= self.pristine.len()
+            && pos + w <= self.bytes.len()
+            && self.bytes[pos..pos + w] != self.pristine[pos..pos + w]
+    }
+
+    /// Display string of the original (pristine) value of `(row, field)`.
+    pub fn pristine_display(&self, row: usize, field: &Field) -> String {
+        if row >= self.rows.len() {
+            return String::new();
+        }
+        let pos = self.rows[row] + field.offset;
+        let w = field.ty.width();
+        if pos + w > self.pristine.len() {
+            return String::new();
+        }
+        match field.ty {
+            FieldType::Text => {
+                if pos + 4 > self.pristine.len() {
+                    return String::new();
+                }
+                let rel = u32::from_le_bytes(self.pristine[pos..pos + 4].try_into().unwrap()) as usize;
+                if rel == 0 {
+                    return String::new();
+                }
+                let target = pos.wrapping_add(rel);
+                if target + 2 > self.pristine.len() {
+                    return String::new();
+                }
+                let end = self
+                    .pristine
+                    .windows(4)
+                    .skip(target)
+                    .position(|w| w == MARK)
+                    .map(|p| target + p)
+                    .unwrap_or(self.pristine.len());
+                decode_string(&self.pristine[target..end])
+            }
+            FieldType::F32 => {
+                let bits = u32::from_le_bytes(self.pristine[pos..pos + 4].try_into().unwrap());
+                format!("{:.2}", f32::from_bits(bits))
+            }
+            FieldType::S32 => {
+                let v = i32::from_le_bytes(self.pristine[pos..pos + 4].try_into().unwrap());
+                v.to_string()
+            }
+            FieldType::U32 => {
+                let v = u32::from_le_bytes(self.pristine[pos..pos + 4].try_into().unwrap());
+                v.to_string()
+            }
+            FieldType::U16 => {
+                let v = u16::from_le_bytes(self.pristine[pos..pos + 2].try_into().unwrap());
+                v.to_string()
+            }
+            FieldType::U8 => self.pristine[pos].to_string(),
+        }
+    }
+
+    /// Revert a single field on `row` back to its pristine value (recorded as one undo step).
+    pub fn revert_field(&mut self, row: usize, field: &Field) -> bool {
+        if !self.is_dirty(row, field) {
+            return false;
+        }
+        let pos = self.rows[row] + field.offset;
+        let w = field.ty.width();
+        let old = self.bytes[pos..pos + w].to_vec();
+        let new = self.pristine[pos..pos + w].to_vec();
+        self.bytes[pos..pos + w].copy_from_slice(&new);
+        self.undo.push(Edit { pos, old, new, tail: Vec::new() });
+        self.redo.clear();
+        if field.ty == FieldType::Text {
+            self.refresh_labels();
+        }
+        true
+    }
+
+    /// Revert every field on `row` back to its pristine state (recorded as one undo step).
+    pub fn revert_row(&mut self, row: usize) -> bool {
+        if row >= self.rows.len() {
+            return false;
+        }
+        let pos = self.rows[row];
+        let w = self.row_size;
+        if pos + w > self.pristine.len() || pos + w > self.bytes.len() || self.bytes[pos..pos + w] == self.pristine[pos..pos + w] {
+            return false;
+        }
+        let old = self.bytes[pos..pos + w].to_vec();
+        let new = self.pristine[pos..pos + w].to_vec();
+        self.bytes[pos..pos + w].copy_from_slice(&new);
+        self.undo.push(Edit { pos, old, new, tail: Vec::new() });
+        self.redo.clear();
+        self.refresh_labels();
+        true
     }
 
     pub fn edit_count(&self) -> usize {
@@ -1237,7 +1389,29 @@ impl TableDoc {
         self.bytes != self.pristine
     }
 
+    /// Raw bytes for `row` in the current (possibly edited) document.
+    pub fn row_bytes(&self, row: usize) -> Option<&[u8]> {
+        let start = *self.rows.get(row)?;
+        let end = start.checked_add(self.row_size)?;
+        self.bytes.get(start..end)
+    }
+
+    /// True when any byte of `row` differs from its original file contents.
+    pub fn row_has_changes(&self, row: usize) -> bool {
+        let Some(&start) = self.rows.get(row) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(self.row_size) else {
+            return false;
+        };
+        matches!(
+            (self.bytes.get(start..end), self.pristine.get(start..end)),
+            (Some(cur), Some(orig)) if cur != orig
+        )
+    }
+
     /// The current (possibly edited) BXON bytes.
+    #[cfg(test)]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -1333,6 +1507,27 @@ mod tests {
         let text: Vec<u8> = "やくそう".encode_utf16().flat_map(|u| u.to_le_bytes()).chain([0, 0]).collect();
         assert_eq!(decode_string(&text), "やくそう");
         assert_eq!(decode_string(b"\0@@@"), "");
+    }
+
+    /// An item name already in English (UTF-16 that decodes to plain ASCII) must be written as UTF-16 again: the
+    /// old check looked at the decoded text and wrote 8-bit, which the game shows as an empty name ("You found !").
+    #[test]
+    fn english_item_names_stay_utf16() {
+        let Some(mut doc) = doc("syscmn/item.json") else { return };
+        let name = doc.schema.clone().expect("schema").field("name").expect("name").clone();
+        let icon = doc.schema.clone().expect("schema").field("icon").expect("icon").clone();
+        for text in ["Steel broadsword", "Crystal blade"] {
+            doc.set(203, &name, &Value::Text(text.into())).expect("name write");
+            let pos = doc.rows[203] + name.offset;
+            let target = pos + doc.u32_at(pos) as usize;
+            assert_eq!(&doc.bytes[target..target + 4], &[text.as_bytes()[0], 0, text.as_bytes()[1], 0], "{text} must be UTF-16");
+            assert_eq!(doc.text_value(203, &name), text);
+        }
+        // asset ids stay ASCII
+        doc.set_text(203, &icon, "w_swd_0023").expect("icon write");
+        let pos = doc.rows[203] + icon.offset;
+        let target = pos + doc.u32_at(pos) as usize;
+        assert_eq!(&doc.bytes[target..target + 4], b"w_sw");
     }
 
     #[test]
@@ -1575,7 +1770,7 @@ mod tests {
         let Some(encounters) = doc("gamecmn/encount_table.json") else { return };
         let Some(enemies) = doc("gamecmn/enemy_base.json") else { return };
         let schema = encounters.schema.clone().expect("encounter schema");
-        let slot = schema.field("monster_01").expect("monster_01").clone();
+        let slot = schema.field("monster_1").expect("monster_1").clone();
         assert_eq!(encounters.value(0, &slot), Value::Int(3), "row 0 slot 1 is the Slime");
         let mut filled = 0;
         for row in 0..encounters.row_count() {
@@ -1587,9 +1782,11 @@ mod tests {
             filled += 1;
         }
         assert!(filled > 1000, "expected many filled encounter slots, got {filled}");
-        let zone = schema.field("battle_zone").expect("battle_zone").clone();
-        let Value::Int(zone) = encounters.value(0, &zone) else { panic!("battle_zone must be numeric") };
-        assert!(zone < 2000);
+        // the u32 key at +0x5C: row 0 is encounter 10, and rows are sorted (the game binary-searches them)
+        let id = schema.field("encounter_id").expect("encounter_id").clone();
+        assert_eq!(encounters.value(0, &id), Value::Int(10));
+        let Value::Int(last) = encounters.value(encounters.row_count() - 1, &id) else { panic!("numeric id") };
+        assert!(last > 50_000_000, "the last rows use the 5xxxxxxx ids, got {last}");
     }
 
     /// The passive-skill effect is readable from the row's own text.

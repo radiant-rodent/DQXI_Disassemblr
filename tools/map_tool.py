@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import struct
 import sys
 import time
@@ -65,6 +66,143 @@ def _glitter_item(row: int) -> int:
     return _GLITTER[row] if row < len(_GLITTER) else 0xFFFF
 
 
+_ENC_KEYS: set[int] | None = None
+
+
+def encounter_keys() -> set[int]:
+    """The u32 id of every gamecmn/encount_table row (row +0x5C, the key the game's binary search uses)."""
+    global _ENC_KEYS
+    if _ENC_KEYS is None:
+        try:
+            raw = (DATA_DIR / "packs" / "gamecmn" / "encount_table.bxon").read_bytes()
+            _ENC_KEYS = {u32(raw, 0x2C + i * 96 + 0x5C) for i in range(u32(raw, 0x20))}
+        except OSError:
+            _ENC_KEYS = set()
+    return _ENC_KEYS
+
+
+# Encounter records of a layer container (docs/ENCOUNTERS.md). Each starts with three (count, self-relative pointer)
+# lists of 12-byte entries {u32 encounter A, u32 encounter B, u32 condition word}; list 0/1/2 hold ids that start
+# x0/x1/x2 (read as the three story phases). kind, container field, record size, centre, size (or None), key word.
+_ENC_KINDS = {
+    88: ("monster_zone", re.compile(r"/\+0x04/items(\[\d+\])?/\+0x00/items"), 0x18, 0x24, 0x54),
+    136: ("monster_spawn", re.compile(r"/\+0x04/items(\[\d+\])?/\+0x08/items"), 0x30, None, 0x84),
+    60: ("encounter_area", re.compile(r"/\+0x04/items(\[\d+\])?/\+0x18/items"), 0x18, 0x24, 0x38),
+}
+
+
+def _encounter_object(path: str, size, off: int, raw: bytes) -> dict | None:
+    spec = _ENC_KINDS.get(size)
+    if spec is None or not spec[1].search(path) or off + size > len(raw):
+        return None
+    kind, _, at_pos, at_size, at_key = spec
+    keys = encounter_keys()
+    props = []
+    for phase, so in enumerate((0x00, 0x08, 0x10), 1):
+        count, ptr = u32(raw, off + so), u32(raw, off + so + 4)
+        if count == 0:
+            continue
+        # self-relative and 32-bit: a record moved by an append (level_records) points back at its old lists
+        base = (off + so + 4 + ptr) & 0xFFFFFFFF
+        if count > 40 or base + 12 * count > len(raw):
+            return None
+        for j in range(count):
+            e = base + 12 * j
+            a, b = u32(raw, e), u32(raw, e + 4)
+            if any(v != 0xFFFFFFFF and v not in keys for v in (a, b)):
+                return None
+            tag = f"story {phase}" + (f" #{j + 1}" if count > 1 else "")
+            hint = (f"encounter id (row +0x5C of gamecmn/encount_table) of list +0x{so:02X} entry {j}; "
+                    "4294967295 = none. List 1/2/3 hold ids starting x0/x1/x2: read as story phase (unproven)")
+            props.append({"name": f"{tag} · A", "offset": f"0x{e:X}", "type": "u32", "value": a, "editable": True,
+                          "hint": hint + ". Set A is the default"})
+            props.append({"name": f"{tag} · B", "offset": f"0x{e + 4:X}", "type": "u32", "value": b, "editable": True,
+                          "hint": hint + ". The game takes B instead of A when a spawn flag is 1 (code 0x62AA7C; maybe night, unproven)"})
+            props.append({"name": f"{tag} · when", "offset": f"0x{e + 8:X}", "type": "u8", "value": raw[e + 8], "editable": True,
+                          "hint": "condition bits: the entry is used when they share a bit with the spawn context (code 0x62FA90); 7 on most, 1 and 2 on paired entries"})
+    if not props:
+        return None
+    pos = [f32(raw, off + at_pos + i * 4) for i in range(3)]
+    if not all(plausible(v) for v in pos):
+        return None
+    scale = [1.0, 1.0, 1.0]
+    offsets = {"position": [f"0x{off + at_pos + i * 4:X}" for i in range(3)]}
+    if at_size is not None:
+        scale = [f32(raw, off + at_size + i * 4) for i in range(3)]
+        if all(plausible(v) and v > 0 for v in scale):
+            offsets["scale"] = [f"0x{off + at_size + i * 4:X}" for i in range(3)]
+        else:
+            scale = [1.0, 1.0, 1.0]
+    # the three story-phase list heads (count, self-relative pointer from head+4): pointing an empty list at a filled one's
+    # entries makes those monsters appear in that act too, with no new bytes (docs/ENCOUNTERS.md, emulator-proven)
+    for phase, so in enumerate((0x00, 0x08, 0x10), 1):
+        props.append({"name": f"phase {phase} list count", "offset": f"0x{off + so:X}", "type": "u32",
+                      "value": u32(raw, off + so), "editable": True, "hint": f"number of entries of story phase {phase}"})
+        props.append({"name": f"phase {phase} list pointer", "offset": f"0x{off + so + 4:X}", "type": "u32",
+                      "value": u32(raw, off + so + 4), "editable": True,
+                      "hint": f"self-relative pointer (from this word + 4) to the entries of story phase {phase}"})
+    if kind == "monster_spawn":
+        # floats after the position (docs/ENCOUNTERS.md, "Roaming symbols": code-traced, not all emulator-tested)
+        for rel, name, hint in (
+                (0x48, "spread", "wander radius: symbols appear (without a fixed spawn point) and wander this far from the point; "
+                                 "retail 2..10. Wander targets ignore walls, so keep it inside the walkable area"),
+                (0x4C, "activation distance", "20 in retail; read as the distance at which the point spawns symbols (unproven)"),
+                (0x54, "extra leash", "added to the wander radius for how far a symbol may chase before turning back"),
+                (0x5C, "float +0x5C", "unknown float"),
+                (0x60, "spread 3", "third radius (retail like +0x48; unproven)"),
+                (0x64, "float +0x64", "unknown float"),
+                (0x68, "float +0x68", "always 10 in retail")):
+            bits = u32(raw, off + rel)
+            if plausible(struct.unpack("<f", struct.pack("<I", bits))[0]):
+                props.append({"name": name, "offset": f"0x{off + rel:X}", "type": "f32", "value": bits, "editable": True,
+                              "hint": hint + ". Stored as a float; Save to mod writes it as one"})
+        # walk path (+0x18 list) and fixed spawn position (+0x20 list): each a (count, self-relative pointer) to one header
+        # {u32 point count, i32 pointer from header+4 to 12-byte points, u8 mode (0 = follow), u8 end}. Exported as f32
+        # props "walk N x/y/z" and "spawn at x/y/z"; the editor draws them and moves them with the point ("anchor" = the
+        # position at export, never written)
+        for field, label in ((0x18, "walk"), (0x20, "spawn at")):
+            n, rel = u32(raw, off + field), u32(raw, off + field + 4)
+            if n == 0:
+                continue
+            head = (off + field + 4 + rel) & 0xFFFFFFFF
+            if head + 12 > len(raw):
+                continue
+            count, prel = u32(raw, head), u32(raw, head + 4)
+            pts = (head + 4 + prel) & 0xFFFFFFFF
+            if not 0 < count <= 32 or pts + 12 * count > len(raw):
+                continue
+            if label == "spawn at":
+                count = 1
+            for j in range(count):
+                for a, axis in enumerate("xyz"):
+                    at = pts + 12 * j + 4 * a
+                    name = f"walk {j + 1} {axis}" if label == "walk" else f"spawn at {axis}"
+                    what = (f"walk path point {j + 1} of {count}: symbols of this point patrol through the points in order "
+                            "(and ignore the leash)") if label == "walk" else "fixed spawn position: symbols appear here instead of scattering"
+                    props.append({"name": name, "offset": f"0x{at:X}", "type": "f32", "value": u32(raw, at), "editable": True,
+                                  "hint": what + ". Drawn in the viewport; moves with the spawn point"})
+            if label == "walk":
+                props.append({"name": "walk mode", "offset": f"0x{head + 8:X}", "type": "u8", "value": raw[head + 8],
+                              "editable": True, "hint": "0 = symbols follow the path (code 0x179430); other values: not traced"})
+        if any(p["name"].startswith(("walk ", "spawn at ")) for p in props):
+            for a, axis in enumerate("xyz"):
+                props.append({"name": f"anchor {axis}", "offset": "", "type": "f32", "value": u32(raw, off + at_pos + 4 * a),
+                              "editable": False, "hint": "position at export; the editor moves the path by position - anchor"})
+    props.append({"name": "key", "offset": f"0x{off + at_key:X}", "type": "u32", "value": u32(raw, off + at_key),
+                  "editable": False, "hint": "top byte = level group id (like an actor's key 60); low bytes look like a record id"})
+    return {
+        "kind": kind,
+        "shape": size,
+        "path": path,
+        "record_offset": f"0x{off:X}",
+        "position": pos,
+        "scale": scale,
+        "rotation": [0.0, 0.0, 0.0],
+        "field_offsets": offsets,
+        "props": props,
+    }
+
+
 def collect_records(node, path="root"):
     """Yield (path, record) for every structural record with an offset and size."""
     if isinstance(node, dict):
@@ -79,6 +217,10 @@ def collect_records(node, path="root"):
             yield from collect_records(v, f"{path}[{i}]")
 
 
+PARTY_NAMES = {1: "Erik", 2: "Veronica", 3: "Serena", 4: "Sylvando", 5: "Jade", 6: "Rab", 7: "Hendrik",
+               27: "Serena (story variant)"}
+
+
 def candidate_objects(struct: dict, raw: bytes) -> list[dict]:
     """Extract transform-like records from the structural graph.
 
@@ -87,10 +229,48 @@ def candidate_objects(struct: dict, raw: bytes) -> list[dict]:
       * 120 bytes: position xyz, ..., scale xyz, ..., rotation xyz/radians, flags
     Both are exposed with their exact byte offsets so edits are reversible.
     """
+    # Map exit event hashes (u32 at +0x14 of +0x68 exit records) -> 3D world position from the
+    # owning +0x188 trigger volume (+0x00 68-byte box position, +0x18 u32 hash list).
+    def rot_at(at: int) -> list[float]:
+        """Euler rotation (radians) stored as three floats; zeros when the words are not angles."""
+        r = [f32(raw, at + i * 4) for i in range(3)] if at + 12 <= len(raw) else [0.0] * 3
+        return r if all(math.isfinite(v) and abs(v) <= 7.0 for v in r) else [0.0, 0.0, 0.0]
+
+    exit_positions: dict[int, list[float]] = {}
+    exit_boxes: dict[int, tuple[int, int]] = {}         # event hash -> (box record offset, volume record offset)
+    for path, rec in collect_records(struct.get("root")):
+        if "/+0x188/items" in path and path.endswith("]") or path.endswith("/+0x188/items"):
+            box = rec.get("+0x00", {}).get("items")
+            if isinstance(box, list):
+                box = box[0] if box else None
+            if not isinstance(box, dict) or "$offset" not in box:
+                continue
+            boff = int(box["$offset"], 16)
+            if boff + 12 > len(raw):
+                continue
+            bpos = [f32(raw, boff + i * 4) for i in range(3)]
+            if not all(plausible(v) for v in bpos):
+                continue
+            evs = rec.get("+0x18", {}).get("items")
+            if evs is None:
+                continue
+            if not isinstance(evs, list):
+                evs = [evs]
+            for ev in evs:
+                if isinstance(ev, dict) and "$offset" in ev:
+                    eoff = int(ev["$offset"], 16)
+                    if eoff + 4 <= len(raw):
+                        exit_positions.setdefault(u32(raw, eoff), bpos)
+                        exit_boxes.setdefault(u32(raw, eoff), (boff, int(rec["$offset"], 16)))
+
     out = []
     for path, rec in collect_records(struct.get("root")):
         size = rec.get("$size")
         off = int(rec["$offset"], 16)
+        enc = _encounter_object(path, size, off, raw)
+        if enc is not None:
+            out.append(enc)
+            continue
         if size == 100 and "/+0x1F0/items" in path:
             # field actor (NPC or monster): confirmed in the emulator, docs/LEVEL_FORMAT.md
             px, py, pz = (f32(raw, off + 0x20 + i * 4) for i in range(3))
@@ -118,11 +298,69 @@ def candidate_objects(struct: dict, raw: bytes) -> list[dict]:
                          "editable": True, "hint": "0x300 usual, 0x100 / 0x200 variants (unknown meaning)"},
                         {"name": "flags 54", "offset": f"0x{off + 0x54:X}", "type": "u32", "value": u32(raw, off + 0x54),
                          "editable": False, "hint": "unknown"},
+                        {"name": "pose", "offset": f"0x{off + 0x59:X}", "type": "u8", "value": raw[off + 0x59],
+                         "editable": True, "hint": "idle pose: 0 = standing (4,442 records), 1 = sitting cross-legged (emulator: a "
+                                                   "character added from the seated donor sat down until this was 0). Other values "
+                                                   "(2, 3, 10, 23 ... on 1,500 records) are other poses, not checked one by one"},
                         {"name": "flags 58", "offset": f"0x{off + 0x58:X}", "type": "u32", "value": u32(raw, off + 0x58),
-                         "editable": False, "hint": "unknown"},
+                         "editable": False, "hint": "the whole word; its second byte is the pose above, 0xFF0000 on most characters"},
                         {"name": "key 60", "offset": f"0x{off + 0x60:X}", "type": "u32", "value": u32(raw, off + 0x60),
                          "editable": False, "hint": "unknown"},
                     ],
+                })
+            continue
+        if size == 116 and "/+0x1F8/items" in path:
+            # party layout slot (camps, party scenes; 2D twin = level2d +0xE0, tools/map2d.py): position +0x28,
+            # rotation +0x34, u16 slot +0x68, u16 player id +0x6A (1 Erik ... 7 Hendrik), key +0x70 (top byte = level
+            # work). The camp script enables ONE layout at random (works 10..15), so the editor shows the first one.
+            px, py, pz = (f32(raw, off + 0x28 + i * 4) for i in range(3))
+            if all(plausible(v) for v in (px, py, pz)):
+                player = int.from_bytes(raw[off + 0x6A:off + 0x6C], "little")
+                work = raw[off + 0x73]
+                out.append({
+                    "kind": "actor",
+                    "shape": 116,
+                    "path": path,
+                    "record_offset": f"0x{off:X}",
+                    "position": [px, py, pz],
+                    "scale": [1.0, 1.0, 1.0],
+                    "rotation": rot_at(off + 0x34),
+                    "label": PARTY_NAMES.get(player, f"Party member {player}"),
+                    "party_member": player,
+                    "work": work,
+                    "field_offsets": {"position": [f"0x{off + 0x28 + i * 4:X}" for i in range(3)],
+                                      "rotation": [f"0x{off + 0x34 + i * 4:X}" for i in range(3)]},
+                    "props": [
+                        {"name": "party slot", "offset": f"0x{off + 0x68:X}", "type": "u16",
+                         "value": int.from_bytes(raw[off + 0x68:off + 0x6A], "little"), "editable": False, "hint": "1..8"},
+                        {"name": "player id", "offset": f"0x{off + 0x6A:X}", "type": "u16", "value": player, "editable": True,
+                         "hint": "which party member sits here: 1 Erik, 2 Veronica, 3 Serena, 4 Sylvando, 5 Jade, 6 Rab, 7 Hendrik, 27 Serena (story variant)"},
+                        {"name": "level work", "offset": f"0x{off + 0x73:X}", "type": "u8", "value": work, "editable": False,
+                         "hint": "the layout's level work id; the camp script picks one of 10/11/12 (13/14/15 after flag 418) at random"},
+                    ],
+                })
+            continue
+        if size == 104 and "/+0x200/items" in path:
+            # the two props of a party layout: horse, then forge (2D +0xF0 lists kind 4 then 2 in all 240 layouts;
+            # the 3D record has no kind byte of its own, so the order is what names them). Position +0x20, rotation +0x2C.
+            px, py, pz = (f32(raw, off + 0x20 + i * 4) for i in range(3))
+            if all(plausible(v) for v in (px, py, pz)):
+                second = path.endswith("[1]")
+                out.append({
+                    "kind": "gimmick",
+                    "shape": 104,
+                    "path": path,
+                    "record_offset": f"0x{off:X}",
+                    "position": [px, py, pz],
+                    "scale": [1.0, 1.0, 1.0],
+                    "rotation": rot_at(off + 0x2C),
+                    "label": "Forge" if second else "Horse",
+                    "camp_prop": 2 if second else 4,
+                    "work": raw[off + 0x67],
+                    "field_offsets": {"position": [f"0x{off + 0x20 + i * 4:X}" for i in range(3)],
+                                      "rotation": [f"0x{off + 0x2C + i * 4:X}" for i in range(3)]},
+                    "props": [{"name": "level work", "offset": f"0x{off + 0x67:X}", "type": "u8", "value": raw[off + 0x67],
+                               "editable": False, "hint": "the party layout this belongs to"}],
                 })
             continue
         if size == 108 and "/+0x240/items" in path:
@@ -138,8 +376,10 @@ def candidate_objects(struct: dict, raw: bytes) -> list[dict]:
                     "record_offset": f"0x{off:X}",
                     "position": [px, py, pz],
                     "scale": [1.0, 1.0, 1.0],
-                    "rotation": [0.0, 0.0, 0.0],
-                    "field_offsets": {"position": [f"0x{off + 0x48:X}", f"0x{off + 0x4C:X}", f"0x{off + 0x50:X}"]},
+                    # rotation in radians right after the position (+0x54..+0x5C; e.g. b014_104a pots at Y = pi/2)
+                    "rotation": rot_at(off + 0x54),
+                    "field_offsets": {"position": [f"0x{off + 0x48:X}", f"0x{off + 0x4C:X}", f"0x{off + 0x50:X}"],
+                                      "rotation": [f"0x{off + 0x54:X}", f"0x{off + 0x58:X}", f"0x{off + 0x5C:X}"]},
                     "props": [
                         {"name": "drop row", "offset": f"0x{off + 0x64:X}", "type": "u16", "value": int.from_bytes(raw[off + 0x64:off + 0x66], "little"),
                          "editable": True, "hint": "row of fieldcmn/fixed_drop_param (item + count the spot gives); 65535 = none / glitter"},
@@ -165,8 +405,11 @@ def candidate_objects(struct: dict, raw: bytes) -> list[dict]:
                     "record_offset": f"0x{off:X}",
                     "position": [px, py, pz],
                     "scale": [1.0, 1.0, 1.0],
-                    "rotation": [0.0, 0.0, 0.0],
-                    "field_offsets": {"position": [f"0x{off + 0x34:X}", f"0x{off + 0x38:X}", f"0x{off + 0x3C:X}"]},
+                    # rotation in radians right after the position (+0x40..+0x48): 398 of 536 chests face
+                    # somewhere other than 0 (b011_001a: -pi/2, pi; b005_107a: 3pi/2)
+                    "rotation": rot_at(off + 0x40),
+                    "field_offsets": {"position": [f"0x{off + 0x34:X}", f"0x{off + 0x38:X}", f"0x{off + 0x3C:X}"],
+                                      "rotation": [f"0x{off + 0x40:X}", f"0x{off + 0x44:X}", f"0x{off + 0x48:X}"]},
                     "props": [
                         {"name": "drop row", "offset": f"0x{off + 0x2E:X}", "type": "u16", "value": int.from_bytes(raw[off + 0x2E:off + 0x30], "little"),
                          "editable": True, "hint": "row of fieldcmn/fixed_drop_param (item + count in the chest); same row as the 2D chest"},
@@ -223,11 +466,129 @@ def candidate_objects(struct: dict, raw: bytes) -> list[dict]:
                         {"name": "type", "offset": f"0x{off + 0x5C:X}", "type": "u16", "value": int.from_bytes(raw[off + 0x5C:off + 0x5E], "little"),
                          "editable": False, "hint": "2 on every record seen"},
                         {"name": "group", "offset": f"0x{off + 0x5E:X}", "type": "u16", "value": int.from_bytes(raw[off + 0x5E:off + 0x60], "little"),
-                         "editable": True, "hint": "candidate monster / encounter id (0x8F..0xDC in d001_001a); not proven"},
+                         "editable": True, "hint": "unknown id (0x8F..0xDC in d001_001a). NOT an encounter: monsters come from the Monster zone / spawn point records (docs/ENCOUNTERS.md)"},
                         {"name": "flags 54", "offset": f"0x{off + 0x54:X}", "type": "u32", "value": u32(raw, off + 0x54),
                          "editable": False, "hint": "0x1010000 / 0x1010001"},
                         {"name": "key 64", "offset": f"0x{off + 0x64:X}", "type": "u32", "value": u32(raw, off + 0x64),
                          "editable": False, "hint": "0x0A...... like the actor key"},
+                    ],
+                })
+            continue
+        if (size == 120 and "/+0x248/items" in path) or (size == 124 and ("/+0x250/items" in path or "/+0x260/items" in path)):
+            # 3D door (+0x248, 120B, g3002), double door (+0x250, 124B, g3003), gate (+0x260, 124B, g3004):
+            # world position at +0x50..+0x58, rotation at +0x5C..+0x64, object type u16 at +0x68, variant u8 at +0x6A
+            px, py, pz = (f32(raw, off + 0x50 + i * 4) for i in range(3))
+            rx, ry, rz = (f32(raw, off + 0x5C + i * 4) for i in range(3))
+            if all(plausible(v) for v in (px, py, pz)):
+                if not all(plausible(v) for v in (rx, ry, rz)):
+                    rx = ry = rz = 0.0
+                obj_type = int.from_bytes(raw[off + 0x68:off + 0x6A], "little")
+                variant = raw[off + 0x6A]
+                door_label = {716: "Door", 717: "Double door", 718: "Gate"}.get(obj_type, "Door")
+                out.append({
+                    "kind": "gimmick",
+                    "label": door_label,
+                    "shape": size,
+                    "path": path,
+                    "record_offset": f"0x{off:X}",
+                    "position": [px, py, pz],
+                    "scale": [1.0, 1.0, 1.0],
+                    "rotation": [rx, ry, rz],
+                    "field_offsets": {
+                        "position": [f"0x{off + 0x50:X}", f"0x{off + 0x54:X}", f"0x{off + 0x58:X}"],
+                        "rotation": [f"0x{off + 0x5C:X}", f"0x{off + 0x60:X}", f"0x{off + 0x64:X}"],
+                    },
+                    "props": [
+                        {"name": "object type", "offset": f"0x{off + 0x68:X}", "type": "u16", "value": obj_type,
+                         "editable": False, "hint": "716 = Door (g3002), 717 = Double door (g3003), 718 = Gate (g3004)"},
+                        {"name": "variant", "offset": f"0x{off + 0x6A:X}", "type": "u8", "value": variant,
+                         "editable": False, "hint": "door style / model variant"},
+                    ],
+                })
+            continue
+        if size == 72 and "/+0x268/items" in path:
+            # dresser / wardrobe: position at +0x24, rotation at +0x30, u16 drop row of fixed_drop_param at +0x40
+            px, py, pz = (f32(raw, off + 0x24 + i * 4) for i in range(3))
+            rx, ry, rz = (f32(raw, off + 0x30 + i * 4) for i in range(3))
+            if all(plausible(v) for v in (px, py, pz)):
+                if not all(plausible(v) for v in (rx, ry, rz)):
+                    rx = ry = rz = 0.0
+                out.append({
+                    "kind": "gimmick",
+                    "label": "Dresser / Wardrobe",
+                    "shape": 72,
+                    "path": path,
+                    "record_offset": f"0x{off:X}",
+                    "position": [px, py, pz],
+                    "scale": [1.0, 1.0, 1.0],
+                    "rotation": [rx, ry, rz],
+                    "field_offsets": {
+                        "position": [f"0x{off + 0x24:X}", f"0x{off + 0x28:X}", f"0x{off + 0x2C:X}"],
+                        "rotation": [f"0x{off + 0x30:X}", f"0x{off + 0x34:X}", f"0x{off + 0x38:X}"],
+                    },
+                    "props": [
+                        {"name": "drop row", "offset": f"0x{off + 0x40:X}", "type": "u16", "value": int.from_bytes(raw[off + 0x40:off + 0x42], "little"),
+                         "editable": True, "hint": "row of fieldcmn/fixed_drop_param (item / gold / coins in this dresser or wardrobe); 65535 = empty"},
+                        {"name": "gimmick id", "offset": f"0x{off + 0x42:X}", "type": "u16", "value": int.from_bytes(raw[off + 0x42:off + 0x44], "little"),
+                         "editable": False, "hint": "1023 = none"},
+                        {"name": "object type", "offset": f"0x{off + 0x3C:X}", "type": "u16", "value": int.from_bytes(raw[off + 0x3C:off + 0x3E], "little"),
+                         "editable": False, "hint": "0x2D1 = dresser / wardrobe"},
+                    ],
+                })
+            continue
+        if size == 72 and "/+0x270/items" in path:
+            # drawer: position at +0x24, rotation at +0x30, u16 drop row of fixed_drop_param at +0x40
+            px, py, pz = (f32(raw, off + 0x24 + i * 4) for i in range(3))
+            rx, ry, rz = (f32(raw, off + 0x30 + i * 4) for i in range(3))
+            if all(plausible(v) for v in (px, py, pz)):
+                if not all(plausible(v) for v in (rx, ry, rz)):
+                    rx = ry = rz = 0.0
+                out.append({
+                    "kind": "gimmick",
+                    "label": "Drawer",
+                    "shape": 72,
+                    "path": path,
+                    "record_offset": f"0x{off:X}",
+                    "position": [px, py, pz],
+                    "scale": [1.0, 1.0, 1.0],
+                    "rotation": [rx, ry, rz],
+                    "field_offsets": {
+                        "position": [f"0x{off + 0x24:X}", f"0x{off + 0x28:X}", f"0x{off + 0x2C:X}"],
+                        "rotation": [f"0x{off + 0x30:X}", f"0x{off + 0x34:X}", f"0x{off + 0x38:X}"],
+                    },
+                    "props": [
+                        {"name": "drop row", "offset": f"0x{off + 0x40:X}", "type": "u16", "value": int.from_bytes(raw[off + 0x40:off + 0x42], "little"),
+                         "editable": True, "hint": "row of fieldcmn/fixed_drop_param (item / gold / coins in this drawer); 65535 = empty"},
+                        {"name": "gimmick id", "offset": f"0x{off + 0x42:X}", "type": "u16", "value": int.from_bytes(raw[off + 0x42:off + 0x44], "little"),
+                         "editable": False, "hint": "1023 = none"},
+                        {"name": "object type", "offset": f"0x{off + 0x3C:X}", "type": "u16", "value": int.from_bytes(raw[off + 0x3C:off + 0x3E], "little"),
+                         "editable": False, "hint": "0x2D2 = drawer"},
+                    ],
+                })
+            continue
+        if size == 72 and "/+0x2A0/items" in path:
+            # bookshelf: position at +0x24, rotation at +0x30, direct u16 item id (recipe book) at +0x3C (65535 = none)
+            px, py, pz = (f32(raw, off + 0x24 + i * 4) for i in range(3))
+            rx, ry, rz = (f32(raw, off + 0x30 + i * 4) for i in range(3))
+            if all(plausible(v) for v in (px, py, pz)):
+                if not all(plausible(v) for v in (rx, ry, rz)):
+                    rx = ry = rz = 0.0
+                out.append({
+                    "kind": "gimmick",
+                    "label": "Bookshelf",
+                    "shape": 72,
+                    "path": path,
+                    "record_offset": f"0x{off:X}",
+                    "position": [px, py, pz],
+                    "scale": [1.0, 1.0, 1.0],
+                    "rotation": [rx, ry, rz],
+                    "field_offsets": {
+                        "position": [f"0x{off + 0x24:X}", f"0x{off + 0x28:X}", f"0x{off + 0x2C:X}"],
+                        "rotation": [f"0x{off + 0x30:X}", f"0x{off + 0x34:X}", f"0x{off + 0x38:X}"],
+                    },
+                    "props": [
+                        {"name": "book item", "offset": f"0x{off + 0x3C:X}", "type": "u16", "value": int.from_bytes(raw[off + 0x3C:off + 0x3E], "little"),
+                         "editable": True, "hint": "item id (recipe book / item found on this bookshelf); 65535 = none"},
                     ],
                 })
             continue
@@ -259,18 +620,25 @@ def candidate_objects(struct: dict, raw: bytes) -> list[dict]:
             continue
         if size == 24 and "/+0x68/items" in path:
             # map-jump table entry: low half of the word at +0x0C = destination map id (row of syscmn/level_map),
-            # high half = locator / kind (docs/LEVEL_FORMAT.md, Warps). It has no position of its own.
+            # high half = locator / kind (docs/LEVEL_FORMAT.md, Warps). Its 3D position comes from the matching
+            # +0x188 trigger volume whose +0x18 event hash matches word 14 (+0x14).
             if u32(raw, off + 0x08) == 0xFFFFFFFF:
                 word = u32(raw, off + 0x0C)
+                h = u32(raw, off + 0x14)
                 out.append({
                     "kind": "exit",
                     "shape": 24,
                     "path": path,
                     "record_offset": f"0x{off:X}",
-                    "position": [0.0, 0.0, 0.0],
+                    "position": exit_positions.get(h, [0.0, 0.0, 0.0]),
                     "scale": [1.0, 1.0, 1.0],
                     "rotation": [0.0, 0.0, 0.0],
-                    "field_offsets": {},
+                    # moving an exit moves its +0x188 trigger volume box (position + its shadow copy, like a placement)
+                    "field_offsets": ({"position": [f"0x{exit_boxes[h][0] + i * 4:X}" for i in range(3)],
+                                       "position_shadow": [f"0x{exit_boxes[h][0] + 0x0C + i * 4:X}" for i in range(3)]}
+                                      if h in exit_boxes else {}),
+                    # the trigger volume record: an imported exit brings it along (same event hash)
+                    "companion": f"0x{exit_boxes[h][1]:X}" if h in exit_boxes else None,
                     "props": [
                         {"name": "destination map", "offset": f"0x{off + 0x0C:X}", "type": "u16", "value": word & 0xFFFF,
                          "editable": True, "hint": "row of syscmn/level_map: the level this exit leads to"},
@@ -364,7 +732,7 @@ def candidate_objects(struct: dict, raw: bytes) -> list[dict]:
     # records (which saved editor projects refer to) stay what they were
     i = 0
     for obj in out:
-        if obj.get("label") in ("Treasure chest", "Tockle spot", "Sparkly spot"):
+        if obj.get("label") in ("Treasure chest", "Tockle spot", "Sparkly spot", "Dresser / Wardrobe", "Drawer", "Bookshelf", "Door", "Double door", "Gate")                 or "party_member" in obj or "camp_prop" in obj:
             obj["id"] = f"g_{obj['record_offset']}"
         else:
             obj["id"] = f"{i:03d}_{obj['record_offset']}"
@@ -460,12 +828,17 @@ def export_donors() -> int:
                 return obj["label"]
             return {0: "Pot / search spot", 1: "Slot machine", 2: "Door", 3: "Keyed door", 4: "Event door",
                     5: "One-way door (open side)", 6: "One-way door (closed side)"}.get(props.get("interaction kind"))
-        return {"actor": "Character (NPC)", "trigger": "Trigger", "symbol": "Roaming monster (symbol)"}.get(obj["kind"])
+        return {"actor": "Character (NPC)", "trigger": "Trigger", "symbol": "Symbol (unknown 104-byte record)",
+                "monster_zone": "Monster zone", "monster_spawn": "Monster spawn point", "encounter_area": "Encounter area",
+                "exit": "Exit"}.get(obj["kind"])
 
-    wanted = ["Character (NPC)", "Treasure chest", "Pot / search spot", "Sparkly spot", "Tockle spot", "Door", "Keyed door", "Event door",
-              "One-way door (open side)", "One-way door (closed side)", "Slot machine", "Trigger", "Roaming monster (symbol)"]
+    wanted = ["Character (NPC)", "Treasure chest", "Pot / search spot", "Dresser / Wardrobe", "Drawer", "Bookshelf",
+              "Sparkly spot", "Tockle spot", "Door", "Keyed door", "Event door",
+              "One-way door (open side)", "One-way door (closed side)", "Slot machine", "Trigger", "Symbol (unknown 104-byte record)",
+              "Monster zone", "Monster spawn point", "Encounter area", "Exit"]
     found: dict[str, dict] = {}
-    for map_id in map_ids():
+    preferred = {"Monster spawn point": ("d002_003a", "0x1DC4")}       # emulator-proven in a custom dungeon level
+    for map_id in [m for m, _ in preferred.values()] + map_ids():
         if len(found) == len(wanted):
             break
         scene_path = OUT_DIR / map_id / "scene.json"
@@ -476,6 +849,11 @@ def export_donors() -> int:
         for obj in scene.get("objects", []):
             name = title(obj)
             if name is None or name in found or name not in wanted:
+                continue
+            if name in preferred and (map_id, obj["record_offset"]) != preferred[name]:
+                continue
+            # a standing character: the first one found used to be a seated Erik, and every character added from it sat down
+            if name == "Character (NPC)" and any(p["name"] == "pose" and p["value"] != 0 for p in obj.get("props", [])):
                 continue
             if level is None:
                 level = level_records.Level((DATA_DIR / "packs" / "level3d" / map_id / "level3d.bxon").read_bytes())

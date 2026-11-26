@@ -71,6 +71,26 @@ batch.
    layouts yet. `include/dqxi.h` adds presentation typedefs. A field offset is only real when call
    sites agree on it.
 
+### In DQXI Studio (Code and Scripts sections)
+
+The C, assembly and Squirrel views share one code view (`viewer_rs/src/ui/code_view.rs`):
+
+| Action | Keys |
+| --- | --- |
+| Navigate like IntelliJ. On a **use**: go to its declaration: local variable or parameter (Squirrel `local`, function and `foreach` parameters; C locals and parameters), else the definition of the function, `func_XXXXXXXX`, branch target, global (`globals.h`), struct (`structs.h`), Squirrel function or native. On a **declaration** (a `local`, a parameter, `function Name(`, a C function's own signature, an `extern`): list its usages, jumping straight there when there is only one. The list is a popup: ↑/↓, Enter, Esc or click | Ctrl+Click, F12, right-click menu |
+| Documentation for the word under the mouse: signature, readable-file header, address; ARM mnemonics and registers; Squirrel opcodes and keywords; for a local variable its declaration and number of uses | hover |
+| Back / forward through jumps, including jumps inside the same file | Alt+Left / Alt+Right, mouse side buttons, the arrow buttons |
+| Find in the open text (match case, whole word) | Ctrl+F, then F3 / Shift+F3 or Enter / Shift+Enter |
+| Go to line (`line` or `line:col`) | Ctrl+G |
+| Toggle line comment, duplicate line (editable views) | Ctrl+/, Ctrl+D |
+| Autocomplete while typing (Squirrel: this script's functions, engine natives, built-ins, keywords, functions of other packs, words in the file; listing: opcodes). Matches prefixes and initials (`gsf` finds GetScenarioFlag) | opens as you type, Ctrl+Space; ↑/↓, Enter/Tab, Esc |
+| Parameter hint inside a call: the current parameter is underlined with its type (`Int32`, `Float32`, `String`, `Bool` …), value range and how many calls it was seen in. Squirrel has no types, so these are inferred from every call site in the 769 decompiled scripts (`viewer_rs/src/data/script_types.rs`); `any` means the game only ever passes expressions or variables there | automatic |
+| Find Usages: every function in the decompiled C that calls or references a function or global (index of `decomp/readable/functions/`, built in the background at start-up); click a row to open it at that line. The **Usages (N)** button shows it for the selected function. In Scripts it opens the Callers tab | Alt+F7, right-click menu |
+
+The view also highlights the current line, other uses of the word under the caret and the
+matching bracket, and auto-indents new lines in the editable views. Compile errors show as red
+dots in the Scripts gutter. A Squirrel native jumps to its C binding in the Code section.
+
 ## Raw Ghidra export
 
 The decompiler ran on a raw ARMv6 import:

@@ -80,3 +80,24 @@ is a **stage** of that chapter; area scripts set the stages mostly in `OnCutScen
 description. 0 = the chapter has begun, 34 = it is over, an unset flag reads 0xFF and matches nothing. Row 28 has no
 name: `ScenarioToCPart` sets it, so "28 >= 0" means the third act. `tools/npc_talk.py scenarios()` exports all of
 this into `npc_talks.json` (`scenarios`); the Inspector shows the names, a chapter / stage picker and the summary.
+
+## Fixes and findings 2026-11-21
+
+* **Text pointers are signed.** About half of all npc_ie line records point *backwards* (`0xFFFCB008`); `tools/npc_talk.py`
+  read them unsigned, so 14,790 of 26,999 lines had no text in the editor (priests, shopkeepers ...). Fixed: 1,083 lines
+  without text remain, and they are command steps with no text pointer.
+* **The English patch pads strings with up to 7 `@`** after the terminator; `tools/bxon.py` accepted 2, so 2,160 strings
+  of 325 banks (church_msg, shop_msg, npc_ie, cutscene text, skill names ...) were invisible in the Dialogues section.
+  `text_tool.py` also kept a string hidden as "replaced by the patch" when another field still used it. Text banks:
+  53,901 -> 56,061 strings; `text_tool.py verify`: all 792 banks still rebuild byte-identically.
+* **Line byte +0x08 = service menu step** (no text): 7 shop, 8 church, 9 inn, 10 bank, 13 casino prize counter (read from
+  which characters carry it; others 1, 21..27 not named). Exported as `m`. The old guess that `npc_list` row bytes 4..7 are
+  shop / inn / bank flags was wrong (byte 4 is set on priests) and is removed.
+* **Church text** = `ui/common_*/church_msg`: 67 rows (steps) x 8 columns (priest styles; column 5 = Tickington's Tockle
+  church). Row word +0x20: low byte 1 = Yes / No question, byte 2 = 1 = narration. Menu labels: `church_text` (Confession,
+  Divination, Resurrection, Purification, Benediction, Rectification, Enable 3D, Switch to 2D, Save Code, Absolution, Quit,
+  Draconian Quest). Which column a priest uses is not decoded (native code); the editor has a picker. The grouping of rows
+  into submenus is read from the wording.
+* Editor: a church step opens a **Church menu** section (menu options, every submenu step, the game talk window with the
+  Yes / No window); the Dialogues section previews talk-type banks in the game talk window (old glyph box under
+  "Glyph widths and line checks").

@@ -143,7 +143,6 @@ pub struct CodePatch {
 
 #[derive(Clone, Debug, Default)]
 pub struct CodeChanges {
-    pub version: String,
     pub by_address: HashMap<u32, CodePatch>,
     /// code caves: (address, size, name, mode)
     pub caves: Vec<(u32, u32, String, String)>,
@@ -158,7 +157,7 @@ fn strings(v: &Value) -> Vec<String> {
 
 impl CodeChanges {
     pub fn read(root: &Path, version: &str) -> Self {
-        let mut out = CodeChanges { version: version.to_string(), ..Default::default() };
+        let mut out = CodeChanges::default();
         if version == "original" {
             return out;
         }

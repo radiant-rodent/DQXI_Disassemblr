@@ -1,30 +1,26 @@
 //! Shared UI helpers: text views with syntax colouring, JSON tree, images.
 
 pub mod asset_jobs;
+pub mod code_docs;
+pub mod code_symbols;
+pub mod code_view;
 pub mod external_editor;
+pub mod icons;
+pub mod navigate;
 pub mod panels;
 pub mod shell;
+pub mod syntax;
 pub mod talk_preview;
 pub mod tool_job;
 pub mod tour;
-
-use std::collections::HashMap;
 
 use eframe::egui;
 
 use crate::theme;
 
 // ---------------------------------------------------------------------------
-// headers and key/value rows
+// key/value rows
 // ---------------------------------------------------------------------------
-pub fn section_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(theme::heading(title));
-    if !subtitle.is_empty() {
-        ui.label(theme::faint_label(subtitle));
-    }
-    ui.add_space(2.0);
-}
-
 pub fn kv_rows(ui: &mut egui::Ui, rows: &[(&str, String)]) {
     egui::Grid::new(ui.next_auto_id())
         .num_columns(2)
@@ -48,7 +44,10 @@ pub enum Lang {
     C,
     Asm,
     Nut,
+    /// the annotated Squirrel bytecode listing (script.nut)
+    NutAsm,
     Json,
+    Python,
 }
 
 impl Lang {
@@ -58,139 +57,31 @@ impl Lang {
             "s" | "asm" => Lang::Asm,
             "nut" => Lang::Nut,
             "json" => Lang::Json,
+            "py" => Lang::Python,
             _ => Lang::Plain,
         }
     }
 }
 
-fn is_ident(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '.' || c == '$'
-}
-
-/// Colour one source line into an egui layout job.
+/// Colour one source line into an egui layout job (used by the simple line views).
 pub fn highlight_line(line: &str, lang: Lang) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     let font = egui::FontId::monospace(12.5);
-    let push = |job: &mut egui::text::LayoutJob, text: &str, color: egui::Color32| {
-        if text.is_empty() {
-            return;
+    let mut push = |text: &str, color: egui::Color32, italics: bool| {
+        if !text.is_empty() {
+            job.append(text, 0.0, egui::TextFormat { font_id: font.clone(), color, italics, ..Default::default() });
         }
-        job.append(
-            text,
-            0.0,
-            egui::TextFormat {
-                font_id: font.clone(),
-                color,
-                ..Default::default()
-            },
-        );
     };
-    if lang == Lang::Plain {
-        push(&mut job, line, theme::MONO);
-        return job;
+    let mut at = 0;
+    for t in syntax::tokenize(line, lang) {
+        push(&line[at..t.start], theme::MONO, false);
+        push(&line[t.start..t.end], syntax::color(t.kind), t.kind == syntax::Tok::Comment);
+        at = t.end;
     }
-
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        // comments
-        let comment = match lang {
-            Lang::Asm => c == '@' || (c == '/' && chars.get(i + 1) == Some(&'/')),
-            Lang::Nut => c == '/' && chars.get(i + 1) == Some(&'/'),
-            _ => (c == '/' && chars.get(i + 1) == Some(&'/'))
-                || (c == '/' && chars.get(i + 1) == Some(&'*')),
-        };
-        if comment {
-            let rest: String = chars[i..].iter().collect();
-            push(&mut job, &rest, theme::COL_COMMENT);
-            break;
-        }
-        if c == '#' && lang == Lang::C {
-            let rest: String = chars[i..].iter().collect();
-            push(&mut job, &rest, theme::COL_COMMENT);
-            break;
-        }
-        // strings
-        if c == '"' || (c == '\'' && lang != Lang::C) {
-            let quote = c;
-            let mut j = i + 1;
-            while j < chars.len() && chars[j] != quote {
-                j += 1;
-            }
-            let text: String = chars[i..(j + 1).min(chars.len())].iter().collect();
-            push(&mut job, &text, theme::COL_STRING);
-            i = j + 1;
-            continue;
-        }
-        // numbers (incl. 0x)
-        if c.is_ascii_digit() {
-            let mut j = i;
-            while j < chars.len()
-                && (chars[j].is_ascii_hexdigit() || matches!(chars[j], 'x' | '.' | 'f' | 'u' | 'l'))
-            {
-                j += 1;
-            }
-            let text: String = chars[i..j].iter().collect();
-            let color = if text.starts_with("0x") {
-                theme::COL_ADDR
-            } else {
-                theme::COL_NUMBER
-            };
-            push(&mut job, &text, color);
-            i = j;
-            continue;
-        }
-        if c.is_alphabetic() || c == '_' || c == '.' || c == '$' {
-            let mut j = i;
-            while j < chars.len() && is_ident(chars[j]) {
-                j += 1;
-            }
-            let word: String = chars[i..j].iter().collect();
-            let lower = word.to_lowercase();
-            let color = if KEYWORDS.contains(&lower.as_str()) {
-                theme::COL_KEYWORD
-            } else if TYPES.contains(&lower.as_str()) {
-                theme::COL_TYPE
-            } else if lang == Lang::Asm && ASM_WORDS.contains(&lower.as_str()) {
-                theme::COL_KEYWORD
-            } else if lang == Lang::Json && JSON_LITERALS.contains(&lower.as_str()) {
-                theme::COL_KEYWORD
-            } else {
-                theme::MONO
-            };
-            push(&mut job, &word, color);
-            i = j;
-            continue;
-        }
-        push(&mut job, &c.to_string(), theme::COL_PUNCT);
-        i += 1;
-    }
+    push(&line[at..], theme::MONO, false);
     job
 }
-
-const KEYWORDS: &[&str] = &[
-    "if", "else", "for", "while", "return", "goto", "switch", "case", "default", "break",
-    "continue", "struct", "union", "enum", "typedef", "static", "const", "volatile", "extern",
-    "inline", "void", "sizeof", "do", "using", "namespace", "class", "template", "new", "delete",
-    "nullptr", "true", "false", "def", "elif", "import", "from", "as", "with", "lambda", "none",
-    "not", "and", "or", "in", "is", "pass", "yield", "raise", "try", "except", "finally", "global",
-    "assert", "del", "print", "function", "local", "foreach", "table", "this", "typeof", "clone",
-    "resume", "base", "constructor", "class",
-];
-const TYPES: &[&str] = &[
-    "u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64", "f32", "f64", "int", "long", "short",
-    "char", "float", "double", "unsigned", "signed", "size_t", "bool", "result", "str", "bytes",
-    "list", "dict", "tuple", "set", "object", "int8_t", "uint8_t", "int16_t", "uint16_t",
-    "int32_t", "uint32_t", "int64_t", "uint64_t",
-];
-const ASM_WORDS: &[&str] = &[
-    "push", "pop", "mov", "movs", "movw", "ldr", "str", "add", "sub", "b", "bl", "bx", "blx", "cmp",
-    "bne", "beq", "nop", "mvn", "lsl", "lsr", "and", "orr", "eor", "cbz", "cbnz", "it", "section",
-    "global", "word", "byte", "align",
-];
-const JSON_LITERALS: &[&str] = &["true", "false", "null"];
 
 // ---------------------------------------------------------------------------
 // text view (virtualised, with line numbers)
@@ -198,8 +89,8 @@ const JSON_LITERALS: &[&str] = &["true", "false", "null"];
 pub struct TextState {
     pub lang: Lang,
     pub lines: Vec<String>,
-    pub find: String,
-    pub find_regions: Vec<(usize, std::ops::Range<usize>)>,
+    /// the whole text (for the code views)
+    pub text: String,
     pub scroll_to: Option<usize>,
     pub lines_count: usize,
 }
@@ -209,8 +100,7 @@ impl Default for TextState {
         Self {
             lang: Lang::Plain,
             lines: Vec::new(),
-            find: String::new(),
-            find_regions: Vec::new(),
+            text: String::new(),
             scroll_to: None,
             lines_count: 0,
         }
@@ -220,9 +110,9 @@ impl Default for TextState {
 impl TextState {
     pub fn set(&mut self, text: &str, lang: Lang) {
         self.lines = text.lines().map(|l| l.to_string()).collect();
+        self.text = text.replace("\r\n", "\n");
         self.lang = lang;
         self.lines_count = self.lines.len();
-        self.find_regions.clear();
     }
 }
 
@@ -352,45 +242,6 @@ pub fn image_widget<'a>(
     egui::Image::from_texture(egui::load::SizedTexture::new(handle.id(), size))
 }
 
-/// Tiled thumbnail grid; returns the clicked index (if any).
-pub fn thumb_grid(
-    ui: &mut egui::Ui,
-    id: &str,
-    count: usize,
-    cell: egui::Vec2,
-    mut draw_cell: impl FnMut(&mut egui::Ui, usize, egui::Rect),
-) -> Option<usize> {
-    let mut clicked = None;
-    let spacing = 8.0;
-    let columns = ((ui.available_width() + spacing) / (cell.x + spacing)).floor().max(1.0) as usize;
-    let rows = count.div_ceil(columns);
-    let row_height = cell.y + spacing + 16.0;
-    egui::ScrollArea::vertical()
-        .id_salt(id)
-        .auto_shrink([false, false])
-        .show_rows(ui, row_height, rows, |ui, range| {
-            for row in range {
-                ui.horizontal(|ui| {
-                    for col in 0..columns {
-                        let index = row * columns + col;
-                        if index >= count {
-                            break;
-                        }
-                        let (rect, response) = ui.allocate_exact_size(cell, egui::Sense::click());
-                        draw_cell(ui, index, rect);
-                        if response.clicked() {
-                            clicked = Some(index);
-                        }
-                        if response.double_clicked() {
-                            clicked = Some(index);
-                        }
-                    }
-                });
-            }
-        });
-    clicked
-}
-
 /// Zoomable, pannable image pane.
 pub struct ImagePaneState {
     pub zoom: f32,
@@ -408,16 +259,66 @@ impl Default for ImagePaneState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageBg {
+    #[default]
+    Checker,
+    Black,
+    Slate,
+}
+
+impl ImageBg {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Checker => "Checker",
+            Self::Black => "Black",
+            Self::Slate => "Slate",
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn image_pane(
     ui: &mut egui::Ui,
     handle: &egui::TextureHandle,
     state: &mut ImagePaneState,
     background: egui::Color32,
 ) -> egui::Response {
+    image_pane_impl(ui, handle, state, Some(background), ImageBg::Black)
+}
+
+pub fn image_pane_bg(
+    ui: &mut egui::Ui,
+    handle: &egui::TextureHandle,
+    state: &mut ImagePaneState,
+    bg: ImageBg,
+) -> egui::Response {
+    image_pane_impl(ui, handle, state, None, bg)
+}
+
+fn image_pane_impl(
+    ui: &mut egui::Ui,
+    handle: &egui::TextureHandle,
+    state: &mut ImagePaneState,
+    solid_bg: Option<egui::Color32>,
+    bg: ImageBg,
+) -> egui::Response {
     let size = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, background);
+    if let Some(col) = solid_bg {
+        painter.rect_filled(rect, 0.0, col);
+    } else {
+        match bg {
+            ImageBg::Checker => crate::ui::panels::asset_chrome::paint_checkerboard(&painter, rect, 10.0),
+            ImageBg::Black => {
+                painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(11, 13, 18));
+            }
+            ImageBg::Slate => {
+                painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(32, 37, 48));
+            }
+        }
+    }
     let tex_size = handle.size_vec2();
     if tex_size.x <= 0.0 || tex_size.y <= 0.0 {
         return response;
@@ -447,6 +348,14 @@ pub fn image_pane(
     let draw_rect = egui::Rect::from_center_size(center, draw_size);
     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     painter.image(handle.id(), draw_rect, uv, egui::Color32::WHITE);
+    if solid_bg.is_none() {
+        painter.rect_stroke(
+            draw_rect,
+            0.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+            egui::StrokeKind::Outside,
+        );
+    }
     response
 }
 
@@ -484,28 +393,88 @@ pub fn waveform(
     let size = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::BG_INPUT);
-    let mid = rect.center().y;
+    let ruler_h = if duration > 0.0 { 20.0 } else { 0.0 };
+    let wave_bottom = (rect.bottom() - ruler_h).max(rect.top() + 16.0);
+    let wave_rect = egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), wave_bottom));
+    let ruler_rect = egui::Rect::from_min_max(egui::pos2(rect.left(), wave_bottom), rect.right_bottom());
+
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(13, 15, 20));
+    if ruler_h > 0.0 {
+        painter.rect_filled(ruler_rect, 0.0, egui::Color32::from_rgb(18, 21, 28));
+        painter.line_segment(
+            [ruler_rect.left_top(), ruler_rect.right_top()],
+            egui::Stroke::new(1.0, theme::BORDER),
+        );
+    }
+
+    let mid = wave_rect.center().y;
+    let scale = wave_rect.height() * 0.44;
+    let guide_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14));
+    for sign in [-0.5f32, 0.5] {
+        let y = mid + sign * scale;
+        painter.line_segment(
+            [egui::pos2(rect.left() + 4.0, y), egui::pos2(rect.right() - 4.0, y)],
+            guide_stroke,
+        );
+    }
     painter.line_segment(
         [egui::pos2(rect.left() + 4.0, mid), egui::pos2(rect.right() - 4.0, mid)],
         egui::Stroke::new(1.0, theme::BORDER),
     );
+
+    if duration > 0.0 {
+        let usable_w = (rect.width() - 8.0).max(1.0);
+        for fraction in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let x = rect.left() + 4.0 + fraction * usable_w;
+            if fraction > 0.0 && fraction < 1.0 {
+                painter.line_segment(
+                    [egui::pos2(x, wave_rect.top() + 2.0), egui::pos2(x, wave_rect.bottom())],
+                    guide_stroke,
+                );
+            }
+            painter.line_segment(
+                [egui::pos2(x, ruler_rect.top()), egui::pos2(x, ruler_rect.top() + 4.0)],
+                egui::Stroke::new(1.0, theme::BORDER_LIGHT),
+            );
+            let seconds = (duration * fraction).round() as u32;
+            let align = if fraction <= 0.0 {
+                egui::Align2::LEFT_CENTER
+            } else if fraction >= 1.0 {
+                egui::Align2::RIGHT_CENTER
+            } else {
+                egui::Align2::CENTER_CENTER
+            };
+            painter.text(
+                egui::pos2(x, ruler_rect.center().y + 1.0),
+                align,
+                format!("{}:{:02}", seconds / 60, seconds % 60),
+                egui::FontId::monospace(10.0),
+                theme::TEXT_FAINT,
+            );
+        }
+    }
+
     if mins.is_empty() {
         painter.text(
-            rect.center(),
+            wave_rect.center(),
             egui::Align2::CENTER_CENTER,
-            "no waveform",
+            "No waveform loaded",
             egui::FontId::proportional(12.0),
             theme::TEXT_FAINT,
         );
+        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
         return response;
     }
-    // One filled rect per whole pixel column, each spanning the min/max of the
-    // bins it covers: no sub-pixel line positions, so no anti-aliasing seams.
+
     let left = rect.left() + 4.0;
     let columns = ((rect.width() - 8.0).floor() as usize).max(1);
-    let scale = rect.height() * 0.42;
     let bins = mins.len().min(maxs.len());
+    let play_col = playhead.map(|f| (f.clamp(0.0, 1.0) * columns as f32).round() as usize);
+    let unplayed_outer = egui::Color32::from_rgba_unmultiplied(109, 179, 242, 165);
+    let unplayed_core = egui::Color32::from_rgb(154, 207, 252);
+    let played_outer = egui::Color32::from_rgba_unmultiplied(232, 184, 75, 170);
+    let played_core = egui::Color32::from_rgb(246, 208, 118);
+
     for c in 0..columns {
         let from = c * bins / columns;
         let to = (((c + 1) * bins).div_ceil(columns)).clamp(from + 1, bins);
@@ -516,41 +485,75 @@ pub fn waveform(
             hi = hi.max(maxs[i]);
         }
         let x = (left + c as f32).round();
-        let top = mid - hi * scale;
-        let bottom = (mid - lo * scale).max(top + 1.0);
+        let top = (mid - hi * scale).clamp(wave_rect.top() + 2.0, wave_rect.bottom() - 2.0);
+        let bottom = (mid - lo * scale).max(top + 1.0).clamp(top + 1.0, wave_rect.bottom() - 2.0);
+        let played = play_col.is_some_and(|pc| c <= pc);
+        let (outer, core) = if played {
+            (played_outer, played_core)
+        } else {
+            (unplayed_outer, unplayed_core)
+        };
         painter.rect_filled(
             egui::Rect::from_min_max(egui::pos2(x, top), egui::pos2(x + 1.0, bottom)),
             0.0,
-            theme::INFO,
+            outer,
+        );
+        let c_top = mid + (top - mid) * 0.52;
+        let c_bot = (mid + (bottom - mid) * 0.52).max(c_top + 1.0);
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x, c_top), egui::pos2(x + 1.0, c_bot)),
+            0.0,
+            core,
         );
     }
+
     if let Some(fraction) = playhead {
-        let x = rect.left() + 4.0 + fraction.clamp(0.0, 1.0) * (rect.width() - 8.0);
+        let x = rect.left() + 4.0 + fraction.clamp(0.0, 1.0) * (rect.width() - 8.0).max(1.0);
         painter.line_segment(
-            [egui::pos2(x, rect.top() + 2.0), egui::pos2(x, rect.bottom() - 18.0)],
+            [egui::pos2(x, wave_rect.top() + 2.0), egui::pos2(x, wave_rect.bottom())],
             egui::Stroke::new(2.0, theme::ACCENT),
         );
+        let cap = vec![
+            egui::pos2(x - 4.5, wave_rect.top() + 1.0),
+            egui::pos2(x + 4.5, wave_rect.top() + 1.0),
+            egui::pos2(x, wave_rect.top() + 7.0),
+        ];
+        painter.add(egui::Shape::convex_polygon(cap, theme::ACCENT, egui::Stroke::NONE));
     }
+
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if duration > 0.0 {
-        for fraction in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
-            let x = rect.left() + 4.0 + fraction * (rect.width() - 8.0);
-            painter.line_segment(
-                [egui::pos2(x, rect.bottom() - 16.0), egui::pos2(x, rect.bottom() - 10.0)],
-                egui::Stroke::new(1.0, theme::BORDER_LIGHT),
-            );
-            let seconds = duration * fraction;
-            painter.text(
-                egui::pos2(x, rect.bottom() - 9.0),
-                egui::Align2::CENTER_TOP,
-                format!("{}:{:02}", (seconds as u32) / 60, (seconds as u32) % 60),
-                egui::FontId::proportional(10.0),
-                theme::TEXT_FAINT,
-            );
+        if duration > 0.0 {
+            if let Some(pos) = response.hover_pos() {
+                if rect.contains(pos) {
+                    let frac = ((pos.x - rect.left() - 4.0) / (rect.width() - 8.0).max(1.0)).clamp(0.0, 1.0);
+                    let hx = rect.left() + 4.0 + frac * (rect.width() - 8.0).max(1.0);
+                    painter.line_segment(
+                        [egui::pos2(hx, wave_rect.top() + 2.0), egui::pos2(hx, wave_rect.bottom())],
+                        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(230, 232, 238, 120)),
+                    );
+                    let secs = (duration * frac).round() as u32;
+                    let tip = format!("{}:{:02}", secs / 60, secs % 60);
+                    let label_pos = egui::pos2(
+                        hx.clamp(rect.left() + 26.0, rect.right() - 26.0),
+                        wave_rect.top() + 12.0,
+                    );
+                    let pill = egui::Rect::from_center_size(label_pos, egui::vec2(42.0, 16.0));
+                    painter.rect_filled(pill, 3.0, egui::Color32::from_rgba_unmultiplied(17, 19, 24, 220));
+                    painter.rect_stroke(pill, 3.0, egui::Stroke::new(1.0, theme::BORDER_LIGHT), egui::StrokeKind::Inside);
+                    painter.text(
+                        pill.center(),
+                        egui::Align2::CENTER_CENTER,
+                        tip,
+                        egui::FontId::monospace(10.0),
+                        theme::TEXT,
+                    );
+                }
+            }
         }
     }
+
+    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
     response
 }
 
@@ -563,9 +566,6 @@ pub fn waveform_seek_fraction(response: &egui::Response) -> Option<f32> {
     let rect = response.rect;
     Some(((pos.x - rect.left() - 4.0) / (rect.width() - 8.0).max(1.0)).clamp(0.0, 1.0))
 }
-
-pub type LayoutCache = HashMap<usize, egui::text::LayoutJob>;
-
 
 #[cfg(test)]
 mod zoom_tests {
@@ -653,5 +653,97 @@ impl TableNav for egui_extras::TableBuilder<'_> {
             Some(r) => self.scroll_to_row(r, None),
             None => self,
         }
+    }
+}
+
+/// Computes the vertical scroll offset needed so `row` is fully visible inside
+/// a virtualized `show_rows` container, or `None` if already in view.
+pub fn scroll_offset_for_row(
+    row: usize,
+    row_height: f32,
+    row_gap: f32,
+    view_offset: f32,
+    view_height: f32,
+) -> Option<f32> {
+    let stride = (row_height + row_gap).max(1.0);
+    let top = row as f32 * stride;
+    let bottom = top + row_height;
+    if view_height <= 0.0 {
+        return (row > 0).then_some(top.max(0.0));
+    }
+    if top < view_offset {
+        Some(top.max(0.0))
+    } else if bottom > view_offset + view_height {
+        Some((bottom - view_height).max(0.0))
+    } else {
+        None
+    }
+}
+
+/// Returns the last recorded inner viewport height for a `show_rows_scrolled` list/grid.
+pub fn scroll_view_height(ui: &egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug) -> f32 {
+    let view_id = ui.make_persistent_id((id_salt, "nav_view_state"));
+    let (_, view_height): (f32, f32) = ui.ctx().data(|d| d.get_temp(view_id)).unwrap_or((0.0, 0.0));
+    view_height
+}
+
+/// Virtualized vertical `ScrollArea::show_rows` with exact `item_spacing.y`
+/// synchronization and automatic scroll-to-row tracking.
+pub fn show_rows_scrolled<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    row_height: f32,
+    row_gap: f32,
+    total_rows: usize,
+    scroll_to_row: Option<usize>,
+    add_contents: impl FnOnce(&mut egui::Ui, std::ops::Range<usize>) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let view_id = ui.make_persistent_id((&id_salt, "nav_view_state"));
+    let (view_offset, view_height): (f32, f32) =
+        ui.ctx().data(|d| d.get_temp(view_id)).unwrap_or((0.0, 0.0));
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .auto_shrink([false, false]);
+    if let Some(row) = scroll_to_row {
+        if let Some(off) = scroll_offset_for_row(row, row_height, row_gap, view_offset, view_height) {
+            area = area.vertical_scroll_offset(off);
+        }
+    }
+    let out = ui
+        .scope(|ui| {
+            ui.spacing_mut().item_spacing.y = row_gap;
+            area.show_rows(ui, row_height, total_rows, add_contents)
+        })
+        .inner;
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(view_id, (out.state.clamped_offset().y, out.inner_rect.height())));
+    out
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::scroll_offset_for_row;
+
+    #[test]
+    fn visible_row_does_not_scroll() {
+        assert_eq!(scroll_offset_for_row(3, 38.0, 2.0, 40.0, 300.0), None);
+    }
+
+    #[test]
+    fn row_below_viewport_scrolls_bottom_flush() {
+        // row 10: top = 400, bottom = 438; view [0, 300] -> offset = 138
+        assert_eq!(scroll_offset_for_row(10, 38.0, 2.0, 0.0, 300.0), Some(138.0));
+    }
+
+    #[test]
+    fn row_above_viewport_scrolls_top_flush() {
+        // row 2: top = 80; view_offset = 160 -> offset = 80
+        assert_eq!(scroll_offset_for_row(2, 38.0, 2.0, 160.0, 300.0), Some(80.0));
+    }
+
+    #[test]
+    fn deep_row_uses_exact_stride() {
+        // row 500: stride 40 -> top = 20000, bottom = 20038; view [0, 400] -> 19638
+        assert_eq!(scroll_offset_for_row(500, 38.0, 2.0, 0.0, 400.0), Some(19_638.0));
     }
 }

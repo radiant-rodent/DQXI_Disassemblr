@@ -1,19 +1,32 @@
 //! One module per navigable section.
 
+pub mod asset_chrome;
 pub mod audio;
+pub mod character_import;
 pub mod code;
 pub mod dialogues;
 pub mod editor;
 pub mod editor2d;
 pub mod editor2d_map;
+pub mod encounters_ui;
+pub mod items;
+pub mod loot_ui;
+pub mod monster_ai;
+pub mod monster_import;
+pub mod monsters;
 pub mod talk_edit;
+pub mod layout_canvas;
 pub mod layouts;
+pub mod level_kind;
 pub mod maps;
 pub mod model_anim;
 pub mod models;
 pub mod overview;
 pub mod playtest;
+pub mod playtest_tools;
+pub mod script_links;
 pub mod scripts;
+pub mod service_talk;
 pub mod search;
 pub mod tables;
 pub mod textures;
@@ -22,12 +35,15 @@ use crate::app::Section;
 
 #[derive(Default)]
 pub struct Panels {
+    #[allow(dead_code)]
     pub overview: overview::OverviewPanel,
     pub search: search::SearchPanel,
     pub textures: textures::TexturesPanel,
     pub models: models::ModelsPanel,
     pub layouts: layouts::LayoutsPanel,
     pub scripts: scripts::ScriptsPanel,
+    pub items: items::ItemsPanel,
+    pub monsters: monsters::MonstersPanel,
     pub tables: tables::TablesPanel,
     pub audio: audio::AudioPanel,
     pub code: code::CodePanel,
@@ -55,6 +71,8 @@ impl Panels {
             Section::Models => self.models.reset(),
             Section::Layouts => self.layouts.reset(),
             Section::Scripts => self.scripts.reset(),
+            Section::Items => self.items.reset(),
+            Section::Monsters => self.monsters.reset(),
             Section::Tables => self.tables.reset(),
             Section::Audio => self.audio.reset(),
             Section::Code => self.code.reset(),

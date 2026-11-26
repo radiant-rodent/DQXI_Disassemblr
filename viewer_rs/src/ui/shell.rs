@@ -5,10 +5,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use eframe::egui;
+use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 
 use crate::app::{Section, ViewerApp, Workspace, WORKSPACES};
 use crate::theme;
+use crate::ui::icons::{self, Icon};
+use crate::ui::panels::asset_chrome;
 use crate::utils::human_count;
 
 /// Something in the project that can be opened in its editor.
@@ -117,6 +119,8 @@ impl ViewerApp {
     pub fn undo_active(&mut self) {
         match self.section {
             Section::Editor => self.panels.editor.undo_action(),
+            Section::Items => crate::ui::panels::items::undo_active(self),
+            Section::Monsters => crate::ui::panels::monsters::undo_active(self),
             Section::Tables => crate::ui::panels::tables::undo_active(self),
             Section::Layouts => self.panels.layouts.undo_action(),
             Section::Dialogues => self.panels.dialogues.undo_action(),
@@ -127,6 +131,8 @@ impl ViewerApp {
     pub fn redo_active(&mut self) {
         match self.section {
             Section::Editor => self.panels.editor.redo_action(),
+            Section::Items => crate::ui::panels::items::redo_active(self),
+            Section::Monsters => crate::ui::panels::monsters::redo_active(self),
             Section::Tables => crate::ui::panels::tables::redo_active(self),
             Section::Layouts => self.panels.layouts.redo_action(),
             Section::Dialogues => self.panels.dialogues.redo_action(),
@@ -137,6 +143,8 @@ impl ViewerApp {
     pub fn can_undo_active(&self) -> bool {
         match self.section {
             Section::Editor => self.panels.editor.can_undo(),
+            Section::Items => self.panels.items.can_undo(),
+            Section::Monsters => self.panels.monsters.can_undo(),
             Section::Tables => crate::ui::panels::tables::can_undo_active(self),
             Section::Layouts => self.panels.layouts.can_undo(),
             Section::Dialogues => self.panels.dialogues.can_undo(),
@@ -147,6 +155,8 @@ impl ViewerApp {
     pub fn can_redo_active(&self) -> bool {
         match self.section {
             Section::Editor => self.panels.editor.can_redo(),
+            Section::Items => self.panels.items.can_redo(),
+            Section::Monsters => self.panels.monsters.can_redo(),
             Section::Tables => crate::ui::panels::tables::can_redo_active(self),
             Section::Layouts => self.panels.layouts.can_redo(),
             Section::Dialogues => self.panels.dialogues.can_redo(),
@@ -161,6 +171,14 @@ impl ViewerApp {
         if !self.panels.editor.unsaved_levels().is_empty() {
             self.panels.editor.save_all_levels(&root);
             saved.push("levels");
+        }
+        if self.panels.items.modified_cells() > 0 {
+            crate::ui::panels::items::save_active(self);
+            saved.push("items");
+        }
+        if self.panels.monsters.modified_cells() > 0 {
+            crate::ui::panels::monsters::save_active(self);
+            saved.push("monsters");
         }
         if self.panels.tables.modified_cells() > 0 {
             crate::ui::panels::tables::save_active(self);
@@ -203,7 +221,10 @@ impl ViewerApp {
                 self.go(Section::Playtest);
                 self.panels.playtest.open_play(&root);
             }
-            "project" => self.shell.show_project = !self.shell.show_project,
+            "project" => {
+                let section = self.section;
+                self.shell.toggle_project(section);
+            }
             "output" => self.shell.show_output = !self.shell.show_output,
             "folder" => {
                 let _ = std::process::Command::new("explorer").arg(&root).spawn();
@@ -238,6 +259,14 @@ impl ViewerApp {
         if self.panels.scripts.is_dirty() {
             out.push("Script: edits not compiled to the mod".to_string());
         }
+        let item_cells = self.panels.items.modified_cells();
+        if item_cells > 0 {
+            out.push(format!("Items: {item_cells} modified field(s), not written to the mod"));
+        }
+        let monster_cells = self.panels.monsters.modified_cells();
+        if monster_cells > 0 {
+            out.push(format!("Monsters: {monster_cells} modified field(s), not written to the mod"));
+        }
         let cells = self.panels.tables.modified_cells();
         if cells > 0 {
             out.push(format!("Tables: {cells} modified cell(s), not written to the mod"));
@@ -246,14 +275,59 @@ impl ViewerApp {
     }
 }
 
+/// Default Project dock visibility per workspace (`Home`, `World`, `Assets`, `Data`, `Play`).
+/// Hidden in `Assets` and `Data` because those workspaces already include their own browsers.
+const DEFAULT_PROJECT_DOCK: [bool; 5] = [true, true, false, false, false];
+
+fn ws_index(ws: Workspace) -> usize {
+    match ws {
+        Workspace::Home => 0,
+        Workspace::World => 1,
+        Workspace::Assets => 2,
+        Workspace::Data => 3,
+        Workspace::Play => 4,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ProjectScope {
+    #[default]
+    All,
+    Levels,
+    Models,
+    Textures,
+    Layouts,
+    Audio,
+    Data,
+}
+
+fn scope_color(id: &str) -> Color32 {
+    match id {
+        "levels" | "maps" => Color32::from_rgb(94, 201, 138),
+        "models" => Color32::from_rgb(108, 178, 245),
+        "textures" => Color32::from_rgb(232, 184, 75),
+        "layouts" => Color32::from_rgb(196, 134, 240),
+        "audio" => Color32::from_rgb(238, 152, 92),
+        "tables" | "scripts" => theme::INFO,
+        _ => theme::ACCENT,
+    }
+}
+
 struct Row {
     depth: usize,
     label: String,
+    code: Option<String>,
+    section_color: Color32,
+    full_tooltip: String,
     /// `Some(id)` for a folder
     folder: Option<String>,
     count: Option<usize>,
     target: Option<Target>,
     key: String,
+    /// level category pill (map type) drawn at the right edge
+    tag: Option<crate::ui::panels::level_kind::LevelKind>,
+    /// faint text after the label (who is in a room, where it is entered from)
+    detail: Option<String>,
 }
 
 struct Hit {
@@ -265,6 +339,10 @@ struct Hit {
 #[derive(Default)]
 pub struct Shell {
     pub show_project: bool,
+    project_per_ws: [bool; 5],
+    project_scope: ProjectScope,
+    /// scope to restore when leaving the Level Editor (which forces Levels)
+    scope_before_editor: Option<ProjectScope>,
     pub show_output: bool,
     started: bool,
     output: Vec<(f64, String)>,
@@ -272,7 +350,7 @@ pub struct Shell {
     expanded: HashSet<String>,
     filter: String,
     rows: Vec<Row>,
-    signature: (usize, usize, String, usize),
+    signature: (usize, usize, String, usize, u8),
     cursor: usize,
     current: Option<String>,
     scroll_to_cursor: bool,
@@ -293,16 +371,47 @@ pub struct Shell {
 }
 
 impl Shell {
+    pub fn project_visible(&self, section: Section) -> bool {
+        self.project_per_ws[ws_index(section.workspace())]
+    }
+
+    pub fn toggle_project(&mut self, section: Section) {
+        let i = ws_index(section.workspace());
+        self.project_per_ws[i] = !self.project_per_ws[i];
+        self.show_project = self.project_per_ws[i];
+    }
+
+    pub fn reset_project_docks(&mut self) {
+        self.project_per_ws = DEFAULT_PROJECT_DOCK;
+        self.show_project = true;
+    }
+
+    fn force_rebuild(&mut self) {
+        self.signature.3 = usize::MAX;
+    }
+
     pub fn init(&mut self, root: &std::path::Path) {
         if !self.started {
             self.started = true;
+            self.project_per_ws = DEFAULT_PROJECT_DOCK;
             self.show_project = true;
             self.show_output = false;
-            self.expanded.insert("models".into());
+            self.expanded.insert("levels".into());
             // restore the layout of the last session (editor_layout.json)
             if let Ok(text) = std::fs::read_to_string(root.join("editor_layout.json")) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    self.show_project = v["show_project"].as_bool().unwrap_or(true);
+                    if let Some(ws_obj) = v.get("project_workspaces").and_then(|x| x.as_object()) {
+                        for ws in WORKSPACES {
+                            if let Some(vis) = ws_obj.get(ws.title()).and_then(|x| x.as_bool()) {
+                                self.project_per_ws[ws_index(ws)] = vis;
+                            }
+                        }
+                    } else if let Some(legacy) = v["show_project"].as_bool() {
+                        // Migrate legacy single toggle only to Home & World; keep Assets/Data/Play hidden by default.
+                        self.project_per_ws[0] = legacy;
+                        self.project_per_ws[1] = legacy;
+                    }
+                    self.show_project = self.project_per_ws[0];
                     self.show_output = v["show_output"].as_bool().unwrap_or(false);
                     self.ui_scale = v["ui_scale"].as_f64().map(|x| (x as f32).clamp(0.75, 2.0)).unwrap_or(1.0);
                     if let Some(list) = v["expanded"].as_array() {
@@ -317,8 +426,13 @@ impl Shell {
     fn layout_json(&self) -> String {
         let mut expanded: Vec<&String> = self.expanded.iter().collect();
         expanded.sort();
+        let mut ws_map: BTreeMap<&str, bool> = BTreeMap::new();
+        for ws in WORKSPACES {
+            ws_map.insert(ws.title(), self.project_per_ws[ws_index(ws)]);
+        }
         serde_json::json!({
             "show_project": self.show_project,
+            "project_workspaces": ws_map,
             "show_output": self.show_output,
             "ui_scale": self.ui_scale,
             "expanded": expanded,
@@ -352,7 +466,7 @@ impl Shell {
         if !self.expanded.remove(id) {
             self.expanded.insert(id.to_string());
         }
-        self.signature.3 = usize::MAX; // force a rebuild
+        self.force_rebuild();
     }
 }
 
@@ -360,7 +474,26 @@ impl Shell {
 // project tree
 // ---------------------------------------------------------------------------
 
-type Leaf = (String, String, Target); // group, label, target
+struct Leaf {
+    group: String,
+    code: Option<String>,
+    label: String,
+    target: Target,
+    tooltip: String,
+    tag: Option<crate::ui::panels::level_kind::LevelKind>,
+}
+
+fn leaf(group: String, label: String, target: Target) -> Leaf {
+    let tooltip = label.clone();
+    Leaf {
+        group,
+        code: None,
+        label,
+        target,
+        tooltip,
+        tag: None,
+    }
+}
 
 fn push_section(
     shell: &Shell,
@@ -369,49 +502,280 @@ fn push_section(
     title: &str,
     total: usize,
     flat: bool,
+    omit_root: bool,
     filter: &str,
     leaves: impl FnOnce() -> Vec<Leaf>,
 ) {
+    let col = scope_color(id);
     let filtering = !filter.is_empty();
-    let open = filtering || shell.expanded.contains(id);
+    let open = omit_root || filtering || shell.expanded.contains(id);
     if !open {
-        rows.push(Row { depth: 0, label: title.into(), folder: Some(id.into()), count: Some(total), target: None, key: id.into() });
+        rows.push(Row {
+            depth: 0,
+            label: title.into(),
+            code: None,
+            section_color: col,
+            full_tooltip: format!("{title} ({})", human_count(total)),
+            folder: Some(id.into()),
+            count: Some(total),
+            target: None,
+            key: id.into(),
+            tag: None,
+            detail: None,
+        });
         return;
     }
-    let mut groups: BTreeMap<String, Vec<(String, Target)>> = BTreeMap::new();
-    let mut shown = 0;
-    for (group, label, target) in leaves() {
-        if filtering && !label.to_lowercase().contains(filter) && !target.name().to_lowercase().contains(filter) {
+
+    let mut groups: BTreeMap<String, Vec<Leaf>> = BTreeMap::new();
+    let mut shown = 0usize;
+    for l in leaves() {
+        let hit = !filtering
+            || l.label.to_lowercase().contains(filter)
+            || l.target.name().to_lowercase().contains(filter)
+            || l.code.as_deref().is_some_and(|c| c.to_lowercase().contains(filter))
+            || l.group.to_lowercase().contains(filter)
+            || l.tag.is_some_and(|k| k.name.to_lowercase().contains(filter));
+        if !hit {
             continue;
         }
         shown += 1;
-        groups.entry(if flat { String::new() } else { group }).or_default().push((label, target));
+        groups
+            .entry(if flat { String::new() } else { l.group.clone() })
+            .or_default()
+            .push(l);
     }
     if filtering && shown == 0 {
         return;
     }
-    rows.push(Row { depth: 0, label: title.into(), folder: Some(id.into()), count: Some(if filtering { shown } else { total }), target: None, key: id.into() });
+
+    if !omit_root {
+        rows.push(Row {
+            depth: 0,
+            label: title.into(),
+            code: None,
+            section_color: col,
+            full_tooltip: format!("{title} ({})", human_count(if filtering { shown } else { total })),
+            folder: Some(id.into()),
+            count: Some(if filtering { shown } else { total }),
+            target: None,
+            key: id.into(),
+            tag: None,
+            detail: None,
+        });
+    }
+
+    let base_depth = if omit_root { 0 } else { 1 };
     for (group, items) in groups {
         if flat {
-            for (label, target) in items {
-                let key = format!("{id}/{label}");
-                rows.push(Row { depth: 1, label, folder: None, count: None, target: Some(target), key });
+            for l in items {
+                let key = format!("{id}/{}", l.label);
+                rows.push(Row {
+                    depth: base_depth,
+                    label: l.label,
+                    code: l.code,
+                    section_color: col,
+                    full_tooltip: l.tooltip,
+                    folder: None,
+                    count: None,
+                    target: Some(l.target),
+                    key,
+                    tag: l.tag,
+                    detail: None,
+                });
             }
             continue;
         }
         let gid = format!("{id}/{group}");
         let gopen = filtering || shell.expanded.contains(&gid);
-        rows.push(Row { depth: 1, label: group, folder: Some(gid.clone()), count: Some(items.len()), target: None, key: gid.clone() });
+        rows.push(Row {
+            depth: base_depth,
+            label: group.clone(),
+            code: None,
+            section_color: col,
+            full_tooltip: format!("{group} ({})", human_count(items.len())),
+            folder: Some(gid.clone()),
+            count: Some(items.len()),
+            target: None,
+            key: gid.clone(),
+            tag: None,
+            detail: None,
+        });
         if gopen {
-            for (label, target) in items {
-                let key = format!("{gid}/{label}");
-                rows.push(Row { depth: 2, label, folder: None, count: None, target: Some(target), key });
+            for l in items {
+                let key = format!("{gid}/{}", l.label);
+                rows.push(Row {
+                    depth: base_depth + 1,
+                    label: l.label,
+                    code: l.code,
+                    section_color: col,
+                    full_tooltip: l.tooltip,
+                    folder: None,
+                    count: None,
+                    target: Some(l.target),
+                    key,
+                    tag: l.tag,
+                    detail: None,
+                });
             }
         }
     }
 }
 
-fn signature(app: &ViewerApp, shell: &Shell) -> (usize, usize, String, usize) {
+/// Category folder of a level, from its code's first letter (sort key, id, title).
+fn level_category(code: &str, empty: bool) -> (u8, &'static str, &'static str) {
+    if empty {
+        return (9, "empty", "Empty (nothing to edit)");
+    }
+    match code.as_bytes().first() {
+        Some(b'b') => (0, "towns", "Towns & castles"),
+        Some(b'f') | Some(b'g') => (1, "fields", "Field areas"),
+        Some(b'd') => (2, "dungeons", "Dungeons"),
+        Some(b'm') => (3, "landmarks", "Landmarks"),
+        Some(b'p') => (4, "altars", "Altars & temples"),
+        _ => (5, "other", "Unnamed areas"),
+    }
+}
+
+fn push_levels(shell: &Shell, rows: &mut Vec<Row>, levels: &[String], omit_root: bool, filter: &str) {
+    use crate::ui::panels::{editor::level_label, level_kind};
+    let col = scope_color("levels");
+    let filtering = !filter.is_empty();
+    let open = |k: &str| filtering || shell.expanded.contains(k);
+    if !omit_root {
+        rows.push(Row {
+            depth: 0,
+            label: "Levels".into(),
+            code: None,
+            section_color: col,
+            full_tooltip: format!("Levels ({})", human_count(levels.len())),
+            folder: Some("levels".into()),
+            count: Some(levels.len()),
+            target: None,
+            key: "levels".into(),
+            tag: None,
+            detail: None,
+        });
+        if !open("levels") {
+            return;
+        }
+    }
+    struct Room {
+        code: String,
+        label: String,
+        detail: Option<String>,
+        tooltip: String,
+        tag: Option<level_kind::LevelKind>,
+    }
+    // (category, place code) -> place name, rooms
+    let mut cats: BTreeMap<(u8, &'static str, &'static str), BTreeMap<String, (String, Vec<Room>)>> = BTreeMap::new();
+    for m in levels {
+        let lab = level_label(m);
+        let empty = lab.is_some_and(|l| l.empty);
+        let kind = level_kind::level_kind(m);
+        let place_code: String = m.chars().take(4).collect();
+        let mut place = lab
+            .and_then(|l| l.group.split_once(" \u{b7} ").map(|x| x.1.to_string()))
+            .unwrap_or_else(|| place_code.clone());
+        if let Some(rest) = place.strip_prefix("unnamed area") {
+            place = format!("Unnamed area{rest}");
+        }
+        let label = level_kind::room_name(m, kind);
+        let detail = lab
+            .map(|l| {
+                l.details
+                    .iter()
+                    .filter(|d| !d.starts_with("variant "))
+                    .map(|d| d.strip_prefix("door from ").map(|x| format!("from {x}")).unwrap_or_else(|| d.clone()))
+                    .collect::<Vec<_>>()
+                    .join(" \u{b7} ")
+            })
+            .filter(|d| !d.is_empty());
+        let cat = level_category(m, empty);
+        let mut tooltip = format!("{place} \u{b7} {label}\nfile: {m}");
+        if let Some(k) = kind {
+            tooltip.push_str(&format!("\n{}", level_kind::describe(&k)));
+        }
+        if let Some(l) = lab {
+            if !l.summary.is_empty() {
+                tooltip.push_str(&format!("\n{}", l.summary));
+            }
+            if let Some(d) = &detail {
+                tooltip.push_str(&format!("\n{d}"));
+            }
+        }
+        if filtering {
+            let hay = format!(
+                "{m} {place} {label} {} {} {}",
+                detail.as_deref().unwrap_or(""),
+                cat.2,
+                kind.map(|k| k.name).unwrap_or("")
+            )
+            .to_lowercase();
+            if !hay.contains(filter) {
+                continue;
+            }
+        }
+        let entry = cats.entry(cat).or_default().entry(place_code).or_insert_with(|| (place.clone(), Vec::new()));
+        entry.1.push(Room { code: m.clone(), label, detail, tooltip, tag: if empty { None } else { kind } });
+    }
+    let base = if omit_root { 0 } else { 1 };
+    for ((_, cat_id, cat_title), places) in cats {
+        let ck = format!("levels/{cat_id}");
+        let n: usize = places.values().map(|p| p.1.len()).sum();
+        rows.push(Row {
+            depth: base,
+            label: cat_title.into(),
+            code: None,
+            section_color: col,
+            full_tooltip: format!("{cat_title} ({} levels in {} places)", human_count(n), places.len()),
+            folder: Some(ck.clone()),
+            count: Some(n),
+            target: None,
+            key: ck.clone(),
+            tag: None,
+            detail: None,
+        });
+        if !open(&ck) {
+            continue;
+        }
+        for (pcode, (place, rooms)) in places {
+            let pk = format!("{ck}/{pcode}");
+            rows.push(Row {
+                depth: base + 1,
+                label: place.clone(),
+                code: None,
+                section_color: col,
+                full_tooltip: format!("{place} ({} levels, files {pcode}_*)", rooms.len()),
+                folder: Some(pk.clone()),
+                count: Some(rooms.len()),
+                target: None,
+                key: pk.clone(),
+                tag: None,
+                detail: None,
+            });
+            if !open(&pk) {
+                continue;
+            }
+            for r in rooms {
+                rows.push(Row {
+                    depth: base + 2,
+                    label: r.label,
+                    code: None,
+                    section_color: col,
+                    full_tooltip: r.tooltip,
+                    folder: None,
+                    count: None,
+                    target: Some(Target::Level(r.code.clone())),
+                    key: format!("{pk}/{}", r.code),
+                    tag: r.tag,
+                    detail: r.detail,
+                });
+            }
+        }
+    }
+}
+
+fn signature(app: &ViewerApp, shell: &Shell) -> (usize, usize, String, usize, u8) {
     let (a, b) = match app.data.as_deref() {
         Some(d) => (
             d.textures.items.len() + d.models.items.len() + d.layouts.items.len() + d.scripts.items.len(),
@@ -419,7 +783,13 @@ fn signature(app: &ViewerApp, shell: &Shell) -> (usize, usize, String, usize) {
         ),
         None => (0, 0),
     };
-    (a, b + app.panels.editor.map_count(), shell.filter.to_lowercase(), shell.expanded.len())
+    (
+        a,
+        b + app.panels.editor.map_count(),
+        shell.filter.to_lowercase(),
+        shell.expanded.len(),
+        shell.project_scope as u8,
+    )
 }
 
 fn rebuild(app: &ViewerApp, shell: &mut Shell) {
@@ -429,79 +799,219 @@ fn rebuild(app: &ViewerApp, shell: &mut Shell) {
         shell.rows = rows;
         return;
     };
-    let levels = app.panels.editor.maps();
-    push_section(shell, &mut rows, "levels", "Levels", levels.len(), false, &filter, || {
-        levels
-            .iter()
-            .map(|m| match crate::ui::panels::editor::level_label(m) {
-                // stubs without objects or a room go to one folder at the end instead of cluttering the towns
-                Some(l) if l.empty => ("~ empty stubs (nothing to edit)".to_string(), m.clone(), Target::Level(m.clone())),
-                Some(l) => (l.group.clone(), format!("{m}  {}", l.title.split_once(" \u{b7} ").map(|x| x.1).unwrap_or(&l.title)), Target::Level(m.clone())),
-                None => (m.chars().take(4).collect::<String>(), m.clone(), Target::Level(m.clone())),
-            })
-            .collect()
-    });
-    push_section(shell, &mut rows, "maps", "Areas", d.areas.areas.len(), true, &filter, || {
-        d.areas.areas.iter().map(|a| (String::new(), a.clone(), Target::Area(a.clone()))).collect()
-    });
-    push_section(shell, &mut rows, "models", "Models", d.models.items.len(), false, &filter, || {
-        d.models
-            .items
-            .iter()
-            .map(|m| (m.category.clone(), m.display_name.clone().unwrap_or_else(|| m.name.clone()), Target::Model(m.name.clone())))
-            .collect()
-    });
-    push_section(shell, &mut rows, "textures", "Textures", d.textures.items.len(), false, &filter, || {
-        d.textures.items.iter().map(|t| (t.pack.clone(), t.name.clone(), Target::Texture(t.name.clone()))).collect()
-    });
-    push_section(shell, &mut rows, "audio", "Audio", d.audio.streams.len(), false, &filter, || {
-        d.audio.streams.iter().map(|s| (s.kind.clone(), s.name.clone(), Target::Audio(s.name.clone()))).collect()
-    });
-    push_section(shell, &mut rows, "layouts", "UI layouts", d.layouts.items.len(), false, &filter, || {
-        d.layouts.items.iter().map(|l| (l.pack.clone(), l.stem.clone(), Target::Layout(l.stem.clone()))).collect()
-    });
-    push_section(shell, &mut rows, "tables", "Data tables", d.tables.items.len(), false, &filter, || {
-        d.tables.items.iter().map(|t| (t.category.clone(), t.name.clone(), Target::Table(t.name.clone()))).collect()
-    });
-    push_section(shell, &mut rows, "scripts", "Scripts", d.scripts.items.len(), true, &filter, || {
-        d.scripts.items.iter().map(|s| (String::new(), s.area.clone(), Target::Script(s.area.clone()))).collect()
-    });
+    let scope = shell.project_scope;
+    let show = |s: ProjectScope| scope == ProjectScope::All || scope == s;
+
+    if show(ProjectScope::Levels) {
+        let levels = app.panels.editor.maps();
+        let omit_root = scope == ProjectScope::Levels && filter.is_empty();
+        push_levels(shell, &mut rows, levels, omit_root, &filter);
+    }
+    if show(ProjectScope::Data) {
+        push_section(shell, &mut rows, "maps", "Areas", d.areas.areas.len(), true, false, &filter, || {
+            d.areas.areas.iter().map(|a| leaf(String::new(), a.clone(), Target::Area(a.clone()))).collect()
+        });
+    }
+    if show(ProjectScope::Models) {
+        let omit_root = scope == ProjectScope::Models && filter.is_empty();
+        push_section(shell, &mut rows, "models", "Models", d.models.items.len(), false, omit_root, &filter, || {
+            d.models
+                .items
+                .iter()
+                .map(|m| {
+                    let title = m.display_name.clone().unwrap_or_else(|| m.name.clone());
+                    Leaf {
+                        group: m.category.clone(),
+                        code: m.display_name.as_ref().map(|_| m.name.clone()),
+                        label: title.clone(),
+                        target: Target::Model(m.name.clone()),
+                        tooltip: format!("{title} ({})", m.name),
+                        tag: None,
+                    }
+                })
+                .collect()
+        });
+    }
+    if show(ProjectScope::Textures) {
+        let omit_root = scope == ProjectScope::Textures && filter.is_empty();
+        push_section(shell, &mut rows, "textures", "Textures", d.textures.items.len(), false, omit_root, &filter, || {
+            d.textures.items.iter().map(|t| leaf(t.pack.clone(), t.name.clone(), Target::Texture(t.name.clone()))).collect()
+        });
+    }
+    if show(ProjectScope::Audio) {
+        let omit_root = scope == ProjectScope::Audio && filter.is_empty();
+        push_section(shell, &mut rows, "audio", "Audio", d.audio.streams.len(), false, omit_root, &filter, || {
+            d.audio.streams.iter().map(|s| leaf(s.kind.clone(), s.name.clone(), Target::Audio(s.name.clone()))).collect()
+        });
+    }
+    if show(ProjectScope::Layouts) {
+        let omit_root = scope == ProjectScope::Layouts && filter.is_empty();
+        push_section(shell, &mut rows, "layouts", "UI layouts", d.layouts.items.len(), false, omit_root, &filter, || {
+            d.layouts
+                .items
+                .iter()
+                .map(|l| Leaf {
+                    group: l.category.clone(),
+                    code: None,
+                    label: l.display_name.clone(),
+                    target: Target::Layout(l.rel.clone()),
+                    tooltip: format!("{} ({})", l.display_name, l.stem),
+                    tag: None,
+                })
+                .collect()
+        });
+    }
+    if show(ProjectScope::Data) {
+        push_section(shell, &mut rows, "tables", "Data tables", d.tables.items.len(), false, false, &filter, || {
+            d.tables.items.iter().map(|t| leaf(t.category.clone(), t.name.clone(), Target::Table(t.name.clone()))).collect()
+        });
+        push_section(shell, &mut rows, "scripts", "Scripts", d.scripts.items.len(), true, false, &filter, || {
+            d.scripts.items.iter().map(|s| leaf(String::new(), s.area.clone(), Target::Script(s.area.clone()))).collect()
+        });
+    }
     shell.rows = rows;
 }
 
-fn project_dock(app: &mut ViewerApp, shell: &mut Shell, ui: &mut egui::Ui) {
+fn project_dock(app: &mut ViewerApp, shell: &mut Shell, ui: &mut egui::Ui, unsaved_levels: &HashSet<String>) {
     ui.add_space(4.0);
+    // Compact header with utility buttons: Locate Active, Collapse All, Expand, Close
     ui.horizontal(|ui| {
-        ui.label(theme::heading("Project"));
-        ui.label(theme::faint_label("Ctrl+B"));
+        ui.label(egui::RichText::new("Project").size(13.5).strong().color(theme::TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(egui::Button::new("×").min_size(Vec2::new(20.0, 20.0)))
+                .on_hover_text("Hide Project dock [Ctrl+B]")
+                .clicked()
+            {
+                shell.toggle_project(app.section);
+            }
+            if ui
+                .add(egui::Button::new("+").min_size(Vec2::new(20.0, 20.0)))
+                .on_hover_text("Expand visible folders")
+                .clicked()
+            {
+                if shell.project_scope == ProjectScope::All {
+                    for s in ["levels", "maps", "models", "textures", "audio", "layouts", "tables", "scripts"] {
+                        shell.expanded.insert(s.into());
+                    }
+                } else {
+                    let folders: Vec<String> = shell
+                        .rows
+                        .iter()
+                        .filter(|r| r.depth == 0)
+                        .filter_map(|r| r.folder.clone())
+                        .collect();
+                    for f in folders {
+                        shell.expanded.insert(f);
+                    }
+                }
+                shell.force_rebuild();
+            }
+            if ui
+                .add(egui::Button::new("-").min_size(Vec2::new(20.0, 20.0)))
+                .on_hover_text("Collapse all folders")
+                .clicked()
+            {
+                shell.expanded.clear();
+                shell.force_rebuild();
+            }
+            if icons::icon_button_sized(
+                ui,
+                Icon::Focus,
+                Vec2::new(22.0, 20.0),
+                false,
+                shell.current.is_some(),
+                None,
+                "Locate active item in tree",
+            )
+            .clicked()
+            {
+                if let Some(cur_key) = shell.current.clone() {
+                    // open every folder on the way (levels nest category / place / room)
+                    for (i, c) in cur_key.char_indices() {
+                        if c == '/' {
+                            shell.expanded.insert(cur_key[..i].to_string());
+                        }
+                    }
+                    shell.project_scope = ProjectScope::All;
+                    shell.force_rebuild();
+                    rebuild(app, shell);
+                    if let Some(pos) = shell.rows.iter().position(|r| r.key == cur_key) {
+                        shell.cursor = pos;
+                        shell.scroll_to_cursor = true;
+                    }
+                }
+            }
+        });
     });
-    let entry = ui.add(
-        egui::TextEdit::singleline(&mut shell.filter)
-            .hint_text("Filter files\u{2026}")
-            .desired_width(f32::INFINITY),
-    );
+    ui.add_space(3.0);
+
+    // Search bar with clear button
+    if asset_chrome::search_bar(ui, &mut shell.filter, "Filter files…") {
+        shell.force_rebuild();
+    }
     if std::mem::take(&mut shell.palette_fresh) {
         // palette closed: nothing to do, kept so the field exists for later focus requests
     }
-    if entry.changed() {
-        shell.signature.3 = usize::MAX;
+    ui.add_space(4.0);
+
+    // The Level Editor's dock lists levels only (no chips); other sections get the scope chips back.
+    let levels_only = app.section == Section::Editor;
+    if levels_only {
+        if shell.project_scope != ProjectScope::Levels {
+            shell.scope_before_editor = Some(shell.project_scope);
+            shell.project_scope = ProjectScope::Levels;
+            shell.force_rebuild();
+        }
+    } else if let Some(prev) = shell.scope_before_editor.take() {
+        shell.project_scope = prev;
+        shell.force_rebuild();
     }
+
+    // Scope filter chips
+    if !levels_only {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+        for (sc, label, col) in [
+            (ProjectScope::All, "All", theme::ACCENT),
+            (ProjectScope::Levels, "Levels", scope_color("levels")),
+            (ProjectScope::Models, "Models", scope_color("models")),
+            (ProjectScope::Textures, "Textures", scope_color("textures")),
+            (ProjectScope::Layouts, "Layouts", scope_color("layouts")),
+            (ProjectScope::Audio, "Audio", scope_color("audio")),
+            (ProjectScope::Data, "Data", theme::INFO),
+        ] {
+            if asset_chrome::category_chip(ui, label, col, shell.project_scope == sc).clicked() {
+                shell.project_scope = sc;
+                shell.cursor = 0;
+                shell.scroll_to_cursor = true;
+                shell.force_rebuild();
+            }
+        }
+    });
+    }
+
     let sig = signature(app, shell);
     if sig != shell.signature {
         shell.signature = sig;
         rebuild(app, shell);
         shell.cursor = shell.cursor.min(shell.rows.len().saturating_sub(1));
     }
+    ui.add_space(3.0);
     ui.separator();
 
-    // keyboard: the dock owns the arrows while the pointer is over it
+    // Keyboard navigation when hovering the dock
     let hovered = ui.rect_contains_pointer(ui.max_rect()) && !ui.ctx().egui_wants_keyboard_input();
     let mut activate: Option<usize> = None;
     if hovered && !shell.rows.is_empty() {
-        let (up, down, left, right, enter) = ui.ctx().input_mut(|i| {
+        let (up, down, page_up, page_down, home, end, left, right, enter) = ui.ctx().input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Home),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::End),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
@@ -516,6 +1026,22 @@ fn project_dock(app: &mut ViewerApp, shell: &mut Shell, ui: &mut egui::Ui) {
             shell.cursor = (shell.cursor + 1).min(last);
             shell.scroll_to_cursor = true;
         }
+        if page_up {
+            shell.cursor = shell.cursor.saturating_sub(15);
+            shell.scroll_to_cursor = true;
+        }
+        if page_down {
+            shell.cursor = (shell.cursor + 15).min(last);
+            shell.scroll_to_cursor = true;
+        }
+        if home {
+            shell.cursor = 0;
+            shell.scroll_to_cursor = true;
+        }
+        if end {
+            shell.cursor = last;
+            shell.scroll_to_cursor = true;
+        }
         let row = &shell.rows[shell.cursor.min(last)];
         let folder = row.folder.clone();
         let open = folder.as_ref().is_some_and(|f| shell.expanded.contains(f));
@@ -526,7 +1052,6 @@ fn project_dock(app: &mut ViewerApp, shell: &mut Shell, ui: &mut egui::Ui) {
             if let Some(f) = folder.filter(|_| open) {
                 shell.toggle(&f);
             } else {
-                // jump to the parent folder
                 let depth = row.depth;
                 if depth > 0 {
                     if let Some(p) = (0..shell.cursor).rev().find(|i| shell.rows[*i].depth < depth) {
@@ -544,75 +1069,153 @@ fn project_dock(app: &mut ViewerApp, shell: &mut Shell, ui: &mut egui::Ui) {
     let total = shell.rows.len();
     let cursor = shell.cursor;
     let mut clicked: Option<usize> = None;
-    let mut area = egui::ScrollArea::vertical().id_salt("project_tree").auto_shrink([false, false]);
-    if std::mem::take(&mut shell.scroll_to_cursor) {
-        area = area.vertical_scroll_offset((cursor as f32 * 19.0 - 120.0).max(0.0));
-    }
-    area.show_rows(ui, 19.0, total, |ui, range| {
+    let scroll_row = std::mem::take(&mut shell.scroll_to_cursor).then_some(cursor);
+    crate::ui::show_rows_scrolled(ui, "project_tree", 22.0, 1.0, total, scroll_row, |ui, range| {
         for i in range {
             let row = &shell.rows[i];
             let selected = shell.current.as_deref() == Some(row.key.as_str());
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 19.0), egui::Sense::click_and_drag());
-            let painter = ui.painter_at(rect);
+            let is_top_group = row.depth == 0 && row.folder.is_some();
+            let is_unsaved = matches!(&row.target, Some(Target::Level(id)) if unsaved_levels.contains(id));
+
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), egui::Sense::click_and_drag());
             if let Some(Target::Model(name)) = &row.target {
-                // models can be dragged onto drop zones (the Inspector's character slot)
                 if response.drag_started() {
                     response.dnd_set_drag_payload(name.clone());
                 }
                 if response.dragged() {
                     if let Some(p) = ui.ctx().pointer_latest_pos() {
-                        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("dnd_ghost"));
-                        ui.ctx().layer_painter(layer).text(p + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(12.0), theme::ACCENT);
+                        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dnd_ghost"));
+                        ui.ctx().layer_painter(layer).text(
+                            p + Vec2::new(12.0, 12.0),
+                            egui::Align2::LEFT_TOP,
+                            name,
+                            egui::FontId::proportional(12.0),
+                            theme::ACCENT,
+                        );
                     }
                 }
             }
-            if i == cursor {
-                painter.rect_filled(rect, 2.0, theme::BG_HOVER);
-            }
-            if selected {
-                painter.rect_filled(rect, 2.0, theme::BG_SELECT);
-            } else if response.hovered() {
-                painter.rect_filled(rect, 2.0, theme::BG_HOVER);
-            }
-            let x = rect.left() + 6.0 + row.depth as f32 * 14.0;
-            let mid = rect.center().y;
-            if let Some(id) = &row.folder {
-                let open = shell.filter.is_empty() && shell.expanded.contains(id) || !shell.filter.is_empty();
-                let c = theme::TEXT_DIM;
-                if open {
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![egui::pos2(x, mid - 2.0), egui::pos2(x + 8.0, mid - 2.0), egui::pos2(x + 4.0, mid + 3.0)],
-                        c,
-                        egui::Stroke::NONE,
-                    ));
+
+            if ui.is_rect_visible(rect) {
+                let painter = ui.painter();
+                let bg = if selected {
+                    theme::BG_SELECT
+                } else if response.hovered() || i == cursor {
+                    theme::BG_HOVER
+                } else if is_top_group {
+                    theme::BG_RAISED
                 } else {
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![egui::pos2(x + 1.0, mid - 4.0), egui::pos2(x + 1.0, mid + 4.0), egui::pos2(x + 6.0, mid)],
-                        c,
-                        egui::Stroke::NONE,
-                    ));
+                    Color32::TRANSPARENT
+                };
+                if bg != Color32::TRANSPARENT {
+                    painter.rect_filled(rect, 3.5, bg);
+                }
+                if selected {
+                    let bar = Rect::from_min_max(rect.left_top(), Pos2::new(rect.left() + 3.0, rect.bottom()));
+                    painter.rect_filled(bar, 1.5, row.section_color);
+                } else if is_top_group {
+                    let bar = Rect::from_min_max(
+                        Pos2::new(rect.left(), rect.top() + 3.0),
+                        Pos2::new(rect.left() + 2.5, rect.bottom() - 3.0),
+                    );
+                    painter.rect_filled(bar, 1.0, row.section_color);
+                }
+
+                let mid = rect.center().y;
+                let mut right_reserve = 6.0;
+                if let Some(n) = row.count {
+                    let txt = human_count(n);
+                    let cg = painter.layout_no_wrap(txt, egui::FontId::proportional(10.5), theme::TEXT_FAINT);
+                    let cw = cg.size().x;
+                    painter.galley(
+                        Pos2::new(rect.right() - cw - 6.0, mid - cg.size().y * 0.5),
+                        cg,
+                        theme::TEXT_FAINT,
+                    );
+                    right_reserve = cw + 12.0;
+                }
+                if is_unsaved {
+                    painter.circle_filled(Pos2::new(rect.right() - right_reserve - 4.0, mid), 3.0, theme::ACCENT);
+                    right_reserve += 10.0;
+                }
+                if let Some(k) = row.tag {
+                    // category pill; the dot is red where monsters can appear, green in safe zones
+                    let tg = painter.layout_no_wrap(k.name.to_string(), egui::FontId::proportional(9.5), k.color);
+                    let w = tg.size().x + 15.0;
+                    let pill = Rect::from_min_max(
+                        Pos2::new(rect.right() - right_reserve - w, mid - 7.5),
+                        Pos2::new(rect.right() - right_reserve, mid + 7.5),
+                    );
+                    painter.rect_filled(pill, 7.5, k.color.gamma_multiply(0.16));
+                    let dot = if k.monsters { Color32::from_rgb(235, 90, 80) } else { Color32::from_rgb(110, 200, 120) };
+                    painter.circle_filled(Pos2::new(pill.left() + 6.5, mid), 2.6, dot);
+                    painter.galley(Pos2::new(pill.left() + 11.0, mid - tg.size().y * 0.5), tg, k.color);
+                    right_reserve += w + 4.0;
+                }
+
+                let x = rect.left() + 8.0 + row.depth as f32 * 13.0;
+                if let Some(id) = &row.folder {
+                    let open = shell.filter.is_empty() && shell.expanded.contains(id) || !shell.filter.is_empty();
+                    let c = theme::TEXT_DIM;
+                    if open {
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![Pos2::new(x, mid - 2.0), Pos2::new(x + 8.0, mid - 2.0), Pos2::new(x + 4.0, mid + 3.0)],
+                            c,
+                            Stroke::NONE,
+                        ));
+                    } else {
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![Pos2::new(x + 1.0, mid - 4.0), Pos2::new(x + 1.0, mid + 4.0), Pos2::new(x + 6.0, mid)],
+                            c,
+                            Stroke::NONE,
+                        ));
+                    }
+                }
+
+                let mut text_x = x + if row.folder.is_some() { 13.0 } else { 4.0 };
+                let clip = Rect::from_min_max(
+                    Pos2::new(text_x, rect.top()),
+                    Pos2::new((rect.right() - right_reserve).max(text_x + 12.0), rect.bottom()),
+                );
+                let rp = painter.with_clip_rect(clip);
+                if let Some(code) = &row.code {
+                    let code_col = if selected { theme::TEXT } else { theme::MONO };
+                    let cg = rp.layout_no_wrap(code.clone(), egui::FontId::monospace(11.0), code_col);
+                    let cw = cg.size().x;
+                    rp.galley(Pos2::new(text_x, mid - cg.size().y * 0.5), cg, code_col);
+                    text_x += cw + 6.0;
+                }
+                let text_col = if selected || is_top_group {
+                    theme::TEXT
+                } else if row.folder.is_some() {
+                    Color32::from_rgb(220, 224, 232)
+                } else {
+                    theme::TEXT_DIM
+                };
+                let font = egui::FontId::proportional(if is_top_group { 12.2 } else { 11.8 });
+                let lg = rp.layout_no_wrap(row.label.clone(), font, text_col);
+                let lw = lg.size().x;
+                rp.galley(Pos2::new(text_x, mid - lg.size().y * 0.5), lg, text_col);
+                if let Some(d) = &row.detail {
+                    let dg = rp.layout_no_wrap(d.clone(), egui::FontId::proportional(10.8), theme::TEXT_FAINT);
+                    rp.galley(Pos2::new(text_x + lw + 7.0, mid - dg.size().y * 0.5), dg, theme::TEXT_FAINT);
                 }
             }
-            let text_x = x + 14.0;
-            let color = if row.folder.is_some() { theme::TEXT } else { theme::TEXT_DIM };
-            let label = crate::utils::elide(&row.label, 34);
-            painter.text(egui::pos2(text_x, mid), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(12.0), color);
-            if let Some(n) = row.count {
-                painter.text(
-                    egui::pos2(rect.right() - 6.0, mid),
-                    egui::Align2::RIGHT_CENTER,
-                    human_count(n),
-                    egui::FontId::proportional(10.5),
-                    theme::TEXT_FAINT,
-                );
-            }
-            if response.clicked() {
+
+            let tip = if matches!(&row.target, Some(Target::Model(_))) {
+                format!("{}\nDrag onto 3D viewport to place", row.full_tooltip)
+            } else {
+                row.full_tooltip.clone()
+            };
+            if response.on_hover_text(tip).clicked() {
                 clicked = Some(i);
             }
         }
     });
+
     if shell.rows.is_empty() {
-        ui.label(theme::faint_label("Nothing indexed yet\u{2026}"));
+        ui.label(theme::faint_label("No matching items."));
     }
 
     let pick = clicked.or(activate);
@@ -742,7 +1345,9 @@ fn search_palette(app: &ViewerApp, query: &str) -> Vec<Hit> {
     take(&mut hits, "audio", &q, d.audio.streams.iter().map(|s| (s.name.clone(), Target::Audio(s.name.clone()))));
     take(&mut hits, "table", &q, d.tables.items.iter().map(|t| (t.name.clone(), Target::Table(t.name.clone()))));
     take(&mut hits, "script", &q, d.scripts.items.iter().map(|s| (s.area.clone(), Target::Script(s.area.clone()))));
-    take(&mut hits, "layout", &q, d.layouts.items.iter().map(|l| (l.stem.clone(), Target::Layout(l.stem.clone()))));
+    take(&mut hits, "layout", &q, d.layouts.items.iter().map(|l| {
+        (format!("{}  ({} · {})", l.display_name, l.stem, l.pack), Target::Layout(l.rel.clone()))
+    }));
     take(&mut hits, "area", &q, d.areas.areas.iter().map(|a| (a.clone(), Target::Area(a.clone()))));
     hits
 }
@@ -925,8 +1530,9 @@ pub fn menu_bar(app: &mut ViewerApp, shell: &mut Shell, ui: &mut egui::Ui) {
             }
         });
         ui.menu_button("View", |ui| {
-            if menu_item(ui, if shell.show_project { "Hide project dock" } else { "Show project dock" }, "Ctrl+B", true) {
-                shell.show_project = !shell.show_project;
+            let proj_vis = shell.project_visible(app.section);
+            if menu_item(ui, if proj_vis { "Hide project dock" } else { "Show project dock" }, "Ctrl+B", true) {
+                shell.toggle_project(app.section);
                 ui.close();
             }
             if menu_item(ui, if shell.show_output { "Hide output" } else { "Show output" }, "Ctrl+J", true) {
@@ -934,7 +1540,7 @@ pub fn menu_bar(app: &mut ViewerApp, shell: &mut Shell, ui: &mut egui::Ui) {
                 ui.close();
             }
             if menu_item(ui, "Reset layout", "", true) {
-                shell.show_project = true;
+                shell.reset_project_docks();
                 shell.show_output = false;
                 shell.ui_scale = 1.0;
                 app.panels.editor.show_scene_dock = true;
@@ -1125,7 +1731,10 @@ fn document_tabs(app: &mut ViewerApp, shell: &mut Shell, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for (i, doc) in shell.docs.iter().enumerate() {
                 let active = shell.current_doc == Some(i);
-                let mut title = format!("{}  {}", doc.kind(), crate::utils::elide(doc.name(), 22));
+                let mut title = match doc {
+                    Target::Level(n) => crate::utils::elide(&crate::ui::panels::level_kind::readable_level(n, false), 34),
+                    _ => format!("{}  {}", doc.kind(), crate::utils::elide(doc.name(), 22)),
+                };
                 if matches!(doc, Target::Level(n) if unsaved_levels.iter().any(|(id, _)| id == n)) {
                     title.push_str("  \u{25cf}");
                 }
@@ -1203,21 +1812,48 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
         shell.palette_selected = 0;
     }
     if project {
-        shell.show_project = !shell.show_project;
+        shell.toggle_project(app.section);
     }
     if output {
         shell.show_output = !shell.show_output;
     }
-    if app.section == Section::Editor && !ctx.egui_wants_keyboard_input() {
-        if save {
-            let root = app.dirs.root.clone();
-            app.panels.editor.save_current(&root);
-        }
-        if undo {
-            app.panels.editor.undo_action();
-        }
-        if redo {
-            app.panels.editor.redo_action();
+    if !ctx.egui_wants_keyboard_input() {
+        match app.section {
+            Section::Editor => {
+                if save {
+                    let root = app.dirs.root.clone();
+                    app.panels.editor.save_current(&root);
+                }
+                if undo {
+                    app.panels.editor.undo_action();
+                }
+                if redo {
+                    app.panels.editor.redo_action();
+                }
+            }
+            Section::Items => {
+                if save {
+                    crate::ui::panels::items::save_active(app);
+                }
+                if undo {
+                    crate::ui::panels::items::undo_active(app);
+                }
+                if redo {
+                    crate::ui::panels::items::redo_active(app);
+                }
+            }
+            Section::Monsters => {
+                if save {
+                    crate::ui::panels::monsters::save_active(app);
+                }
+                if undo {
+                    crate::ui::panels::monsters::undo_active(app);
+                }
+                if redo {
+                    crate::ui::panels::monsters::redo_active(app);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1243,22 +1879,33 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
             .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::same(8)))
             .show(ui, |ui| output_dock(&mut shell, ui));
     }
-    if shell.show_project {
+    if shell.project_visible(app.section) {
+        let unsaved_levels: HashSet<String> = app.panels.editor.unsaved_levels().into_iter().map(|(id, _)| id).collect();
+        let boot_label = app.boot_label_pub();
+        let progress = app.boot_progress();
         egui::Panel::left("project")
             .resizable(true)
-            .default_size(236.0)
-            .min_size(160.0)
+            .default_size(260.0)
+            .min_size(180.0)
             .max_size(460.0)
             .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::symmetric(8, 4)))
             .show(ui, |ui| {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(4.0);
-                    ui.label(theme::faint_label(app.boot_label_pub()));
-                    let progress = app.boot_progress();
-                    ui.add(egui::ProgressBar::new(progress).desired_height(4.0));
+                    if progress < 1.0 {
+                        ui.add_space(4.0);
+                        ui.label(theme::faint_label(&boot_label));
+                        ui.add(egui::ProgressBar::new(progress).desired_height(4.0));
+                    } else {
+                        ui.add_space(2.0);
+                        ui.label(theme::faint_label(format!(
+                            "{} rows · Ctrl+P Quick Open",
+                            human_count(shell.rows.len())
+                        )))
+                        .on_hover_text(boot_label);
+                    }
                     ui.separator();
                     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        project_dock(app, &mut shell, ui);
+                        project_dock(app, &mut shell, ui, &unsaved_levels);
                     });
                 });
             });
@@ -1284,7 +1931,7 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
     if shell.keys_open {
         let mut open = true;
         egui::Window::new("Keyboard shortcuts").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(&ctx, |ui| {
-            let groups: [(&str, &[(&str, &str)]); 3] = [
+            let groups: [(&str, &[(&str, &str)]); 4] = [
                 ("Everywhere", &[
                     ("Ctrl+P", "Quick Open (any level, model, texture, sound, table, script)"),
                     ("Ctrl+Shift+P", "Command palette"),
@@ -1294,14 +1941,28 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
                     ("Ctrl+Z / Ctrl+Y", "Undo / Redo in the front editor"),
                     ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous workspace"),
                 ]),
-                ("Level Editor viewport", &[
+                ("Level Editor (3D)", &[
+                    ("F2", "Switch between 3D and 2D mode"),
                     ("Q W E R", "Select / Move / Rotate / Scale"),
+                    ("X / G", "Toggle Snap / Grid"),
                     ("F", "Focus the selection"),
                     ("Esc", "Deselect"),
                     ("Ctrl+D / Delete", "Duplicate / delete the selection"),
                     ("Drag (Select tool) or Shift+drag", "Box select"),
                     ("Shift+click", "Add or remove a node from the selection"),
                     ("Right-drag / wheel", "Pan / zoom"),
+                ]),
+                ("Level Editor (2D)", &[
+                    ("F2", "Switch between 2D and 3D mode"),
+                    ("1 / 2 / 3", "Objects / Tiles / Collision mode"),
+                    ("F", "Fit map to view"),
+                    ("G / L / C", "Toggle tile grid / labels / walk grid overlay"),
+                    ("B / E / I / M", "Tiles: Paint / Erase / Pick / Select & Move"),
+                    ("Alt+click", "Tiles: quick-pick tile under pointer"),
+                    ("P / S / [ ]", "Tiles: Palette / Solo layer / prev & next layer"),
+                    ("Ctrl+C / Delete / Esc", "Tiles: Copy to brush / Clear / Deselect"),
+                    ("B / E", "Collision: paint Blocked / Walkable"),
+                    ("Ctrl+D / Delete / Esc", "Objects: Duplicate / Delete / Deselect"),
                 ]),
                 ("Scene tree", &[
                     ("Up / Down", "Move the selection"),

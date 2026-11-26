@@ -217,6 +217,7 @@ pub struct PlaytestPanel {
     screenshot: Option<PathBuf>,
     verdict: Option<serde_json::Value>,
     screenshot_note: Option<String>,
+    pub tools: crate::ui::panels::playtest_tools::PlaytestTools,
 }
 
 impl Default for PlaytestPanel {
@@ -242,6 +243,7 @@ impl Default for PlaytestPanel {
             screenshot: None,
             verdict: None,
             screenshot_note: None,
+            tools: Default::default(),
         }
     }
 }
@@ -1051,6 +1053,9 @@ pub fn show(app: &mut ViewerApp, ui: &mut egui::Ui) {
             Tab::Settings => panel.draw_settings_tab(ui, &root, &mut action),
         }
     }
+    if app.panels.playtest.tab == Tab::ExportPlay {
+        crate::ui::panels::playtest_tools::section(app, ui);
+    }
 
     // Settings are persisted only when something actually changed, so typing in
     // the output folder does not write a file on every frame.
@@ -1148,6 +1153,8 @@ fn run_export_job(root: PathBuf, settings: Settings, target: String, play_after:
         // Azahar's LayeredFS cannot apply a Luma code.ips; it needs a whole code.bin (tools/emu refuses the ips).
         args.push("--code".to_string());
         args.push("bin".to_string());
+        // new levels are new RomFS files: Azahar's LayeredFS adds them (docs/NEW_IDS.md)
+        args.push("--allow-new-files".to_string());
     }
     let _ = tx.send(JobMsg::Line(format!("$ python {}", args.join(" "))));
     let export_code = match run_streaming(&root, "python", &args, &tx) {

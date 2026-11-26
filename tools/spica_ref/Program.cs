@@ -69,7 +69,7 @@ if (args.Length >= 2 && args[0] == "anims")
 {
     return DumpAllAnims(args[1]);
 }
-if (args.Length < 3 || (args[0] == "rig" && args.Length < 4) || (args[0] != "textures" && args[0] != "skin" && args[0] != "materials" && args[0] != "obj" && args[0] != "matanims" && args[0] != "rig"))
+if (args.Length < 3 || (args[0] == "rig" && args.Length < 4) || (args[0] != "textures" && args[0] != "env" && args[0] != "skin" && args[0] != "materials" && args[0] != "obj" && args[0] != "matanims" && args[0] != "rig"))
 {
     Console.Error.WriteLine("usage: SpicaRef textures|materials|skin <list.txt> <out> [root]");
     return 2;
@@ -77,6 +77,29 @@ if (args.Length < 3 || (args[0] == "rig" && args.Length < 4) || (args[0] != "tex
 if (args[0] == "rig")
 {
     return DumpRig(args[1], args[2], Path.GetFullPath(args[3]));
+}
+if (args.Length >= 2 && args[0] == "env")
+{
+    // fogs, lights, scenes of one BCH and the lighting / fog / mutable flags of its materials
+    var envH3d = H3D.Open(File.ReadAllBytes(args[1]));
+    Console.WriteLine($"fogs {envH3d.Fogs.Count}, lights {envH3d.Lights.Count}, scenes {envH3d.Scenes.Count}, fog anims {envH3d.FogAnimations.Count}, light anims {envH3d.LightAnimations.Count}, cameras {envH3d.Cameras.Count}");
+    foreach (var f in envH3d.Fogs) Console.WriteLine($"fog {f.Name} {f.Type} {f.Flags} rgba({f.Color.R},{f.Color.G},{f.Color.B},{f.Color.A}) depth {f.MinDepth}..{f.MaxDepth} density {f.Density}");
+    foreach (var sh in envH3d.Shaders) Console.WriteLine($"shader {sh.Name} program bytes {sh.Program?.Length}");
+    foreach (var sc in envH3d.Scenes)
+        foreach (var ls in sc.LightSets) Console.WriteLine($"lightset #{ls.Index}: {string.Join(", ", ls.Names)}");
+    foreach (var l in envH3d.Lights)
+    {
+        var fl = l.Content as SPICA.Formats.CtrH3D.Light.H3DFragmentLight;
+        Console.WriteLine($"light {l.Name} {l.Type} {l.Flags} " + (fl == null ? "" :
+            $"amb({fl.AmbientColor.R},{fl.AmbientColor.G},{fl.AmbientColor.B}) dif({fl.DiffuseColor.R},{fl.DiffuseColor.G},{fl.DiffuseColor.B}) dir({fl.Direction.X:F2},{fl.Direction.Y:F2},{fl.Direction.Z:F2})"));
+    }
+    foreach (var model in envH3d.Models)
+        foreach (var mat in model.Materials)
+        {
+            var p = mat.MaterialParams;
+            Console.WriteLine($"mat {mat.Name}: shader {p.ShaderReference} flags [{p.Flags}] fog#{p.FogIndex} lightset#{p.LightSetIndex} emission({p.EmissionColor.R},{p.EmissionColor.G},{p.EmissionColor.B}) ambient({p.AmbientColor.R},{p.AmbientColor.G},{p.AmbientColor.B}) diffuse({p.DiffuseColor.R},{p.DiffuseColor.G},{p.DiffuseColor.B})");
+        }
+    return 0;
 }
 if (args[0] == "matanims")
 {
@@ -219,6 +242,28 @@ static int DumpMaterials(string listPath, string outPath, string root)
         {
             var h3d = H3D.Open(File.ReadAllBytes(path));
             var list = new List<Dictionary<string, object?>>();
+            // the fragment lights of each scene light set (backgrounds: #0 24h, #1 chara, #2 the area's own light);
+            // the game uses these colours as stored (checked in RAM for x004_001a)
+            var lightSets = new Dictionary<int, List<Dictionary<string, object>>>();
+            foreach (var sc in h3d.Scenes)
+                foreach (var ls in sc.LightSets)
+                    lightSets[ls.Index] = ls.Names
+                        .Select(n => h3d.Lights.Contains(n) ? h3d.Lights[n] : null)
+                        .Where(l => l != null && l.Content is SPICA.Formats.CtrH3D.Light.H3DFragmentLight)
+                        .Select(l =>
+                        {
+                            var fl = (SPICA.Formats.CtrH3D.Light.H3DFragmentLight)l!.Content;
+                            return new Dictionary<string, object>
+                            {
+                                ["name"] = l.Name,
+                                ["type"] = l.Type.ToString(),
+                                ["ambient"] = new int[] { fl.AmbientColor.R, fl.AmbientColor.G, fl.AmbientColor.B },
+                                ["diffuse"] = new int[] { fl.DiffuseColor.R, fl.DiffuseColor.G, fl.DiffuseColor.B },
+                                ["direction"] = new float[] { fl.Direction.X, fl.Direction.Y, fl.Direction.Z },
+                                // point lights shine from here (model space)
+                                ["position"] = new float[] { l.TransformTranslation.X, l.TransformTranslation.Y, l.TransformTranslation.Z },
+                            };
+                        }).ToList();
             foreach (var model in h3d.Models)
             {
                 foreach (var mesh in model.Meshes)
@@ -253,6 +298,15 @@ static int DumpMaterials(string listPath, string outPath, string root)
                             // colour scale per stage (One/Two/Four), e.g. vertex lighting x2
                             ["tev_scale"] = mat == null ? Array.Empty<string>() : mat.MaterialParams.TexEnvStages.Take(2)
                                 .Select(st => st.Scale.Color.ToString()).ToArray(),
+                            // constant colour each of the first two stages reads as "Constant" (RGBA 0..255, from the
+                            // GPU command buffer): tints such as the sky / cloud colours of shared rooms
+                            ["tev_const"] = mat == null ? Array.Empty<int[]>() : mat.MaterialParams.TexEnvStages.Take(2)
+                                .Select(st => new int[] { st.Color.R, st.Color.G, st.Color.B, st.Color.A }).ToArray(),
+                            // the game applies its per-area fog to this material / lights it per pixel (the light and
+                            // fog colours are set at runtime, not stored in the file)
+                            ["fog"] = mat != null && mat.MaterialParams.Flags.HasFlag(SPICA.Formats.CtrH3D.Model.Material.H3DMaterialFlags.IsFogEnabled),
+                            ["frag_light"] = mat != null && mat.MaterialParams.Flags.HasFlag(SPICA.Formats.CtrH3D.Model.Material.H3DMaterialFlags.IsFragmentLightingEnabled),
+                            ["lights"] = mat != null && lightSets.TryGetValue(mat.MaterialParams.LightSetIndex, out var lights) ? lights : null,
                             ["blend_mode"] = mat?.MaterialParams.ColorOperation.BlendMode.ToString() ?? "",
                             ["blend"] = mat == null ? "" : $"{mat.MaterialParams.BlendFunction.ColorSrcFunc},{mat.MaterialParams.BlendFunction.ColorDstFunc}",
                             ["alpha_test"] = mat == null || !mat.MaterialParams.AlphaTest.Enabled ? "" :
@@ -585,8 +639,20 @@ static int DumpRig(string modelPath, string motionPath, string outPath)
         for (int k = 0; k < 4; k++) w.Write(wt[k]);
     }
     var anims = new List<SPICA.Formats.CtrH3D.Animation.H3DAnimation>();
+    var visByName = new Dictionary<string, SPICA.Formats.CtrH3D.Animation.H3DAnimation>();
+    SPICA.Formats.CtrH3D.Animation.H3DAnimation? baseVis = null;
     if (motionPath != "-")
-        anims.AddRange(H3D.Open(File.ReadAllBytes(motionPath)).SkeletalAnimations);
+    {
+        var motionH3D = H3D.Open(File.ReadAllBytes(motionPath));
+        anims.AddRange(motionH3D.SkeletalAnimations);
+        foreach (var va in motionH3D.VisibilityAnimations)
+        {
+            visByName.TryAdd(va.Name, va);
+            if (baseVis == null && (va.Name.EndsWith("_base", StringComparison.OrdinalIgnoreCase)
+                || va.Name.Equals("base", StringComparison.OrdinalIgnoreCase)))
+                baseVis = va;
+        }
+    }
     var byName = new Dictionary<string, int>();
     for (int i = 0; i < nb; i++) byName[skel[i].Name] = i;
     w.Write((uint)anims.Count);
@@ -632,6 +698,26 @@ static int DumpRig(string modelPath, string motionPath, string outPath)
         {
             w.Write((ushort)bi); w.Write((uint)ms.Length);
             foreach (var m in ms) WriteM(w, m);
+        }
+        var mergedVis = new Dictionary<string, bool[]>();
+        if (baseVis != null)
+        {
+            foreach (var e in baseVis.Elements)
+                if (e.Content is SPICA.Formats.CtrH3D.Animation.H3DAnimBoolean b && b.Values.Count > 0)
+                    mergedVis[e.Name] = new[] { b.Values[b.Values.Count - 1] };
+        }
+        if (visByName.TryGetValue(anim.Name, out var visAnim))
+        {
+            foreach (var e in visAnim.Elements)
+                if (e.Content is SPICA.Formats.CtrH3D.Animation.H3DAnimBoolean b && b.Values.Count > 0)
+                    mergedVis[e.Name] = b.Values.ToArray();
+        }
+        w.Write((uint)mergedVis.Count);
+        foreach (var (node, vals) in mergedVis)
+        {
+            WriteStr(w, node);
+            w.Write((uint)vals.Length);
+            foreach (bool v in vals) w.Write((byte)(v ? 1 : 0));
         }
     }
     Console.WriteLine($"{nb} bones, {verts.Count} vertices, {anims.Count} animations -> {outPath}");

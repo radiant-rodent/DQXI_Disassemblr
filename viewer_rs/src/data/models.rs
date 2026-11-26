@@ -12,7 +12,6 @@ pub struct Model {
     pub display_name: Option<String>,
     pub category: String,
     pub obj: PathBuf,
-    pub dir: PathBuf,
     pub rel_dir: String,
     pub size: u64,
     pub has_mtl: bool,
@@ -111,7 +110,6 @@ impl ModelIndex {
                 has_mtl: files.contains(&obj.with_extension("mtl")),
                 has_gltf: files.contains(&obj.with_extension("gltf")),
                 has_bin: files.contains(&obj.with_extension("bin")),
-                dir,
                 obj,
             });
         }
